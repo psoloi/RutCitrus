@@ -240,7 +240,12 @@ namespace RtCli.Modules.Function
 
         public static string[] GetAutoCompleteCommands()
         {
-            return _commands.Keys.ToArray();
+            // 扩展命令 + CLI 命令(精确/前缀)都要参与 Tab 补全
+            return _commands.Keys
+                .Concat(_cliExact.Keys)
+                .Concat(_cliPrefix.Select(x => x.Command))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
         }
     }
 

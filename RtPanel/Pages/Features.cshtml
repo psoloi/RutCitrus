@@ -52,6 +52,12 @@
                 </span>
                 <span class="feature-menu-label">调度器蓝图</span>
             </button>
+            <button type="button" class="feature-menu-item" data-view="packages" onclick="switchFeature('packages', this)">
+                <span class="feature-menu-icon" aria-hidden="true">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8l-9-5-9 5v8l9 5 9-5z"/><path d="M3 8l9 5 9-5"/><path d="M12 13v8"/></svg>
+                </span>
+                <span class="feature-menu-label">包管理器</span>
+            </button>
         </nav>
     </aside>
 
@@ -346,7 +352,225 @@
             </div>
             </div>
         </div>
+
+        <!-- 包管理器 -->
+        <div id="featurePackages" class="feature-view" style="display:none;">
+            <header class="feature-header">
+                <div class="feature-title-wrap">
+                    <div class="feature-title">包管理器</div>
+                    <small class="text-muted">制作实例包 / 全项目包 / 空白实例包, 也可编辑包内文件; 包保存在 RtCli 的 Content/Data/packages, 由服务端直接制作与读写</small>
+                </div>
+                <div class="d-flex gap-2">
+                    <button class="btn btn-sm btn-outline-info" onclick="pkgReload()">刷新</button>
+                </div>
+            </header>
+
+            <div class="feature-subtabs" id="pkgTabs">
+                <button type="button" class="feature-subtab active" data-tab="create" onclick="pkgSwitchTab('create')">制作包</button>
+                <button type="button" class="feature-subtab" data-tab="list" onclick="pkgSwitchTab('list')">包列表</button>
+                <button type="button" class="feature-subtab" data-tab="edit" onclick="pkgSwitchTab('edit')">编辑包</button>
+            </div>
+
+            <div class="feature-body">
+                <!-- 制作包 -->
+                <div id="pkgTabCreate">
+                    <div class="row g-3">
+                        <div class="col-lg-6">
+                            <label class="form-label">包类型</label>
+                            <select class="form-select" id="pkgType" onchange="pkgTypeChanged()">
+                                <option value="instance">实例包(单个实例)</option>
+                                <option value="project">全项目包(配置 + 实例)</option>
+                                <option value="blank">空白实例包(新建实例)</option>
+                            </select>
+                        </div>
+                        <div class="col-lg-3">
+                            <label class="form-label">包名称</label>
+                            <input class="form-control" id="pkgName" placeholder="留空自动生成" />
+                        </div>
+                        <div class="col-lg-3">
+                            <label class="form-label">版本</label>
+                            <input class="form-control" id="pkgVersion" value="1.0.0" />
+                        </div>
+                        <div class="col-12">
+                            <label class="form-label">说明</label>
+                            <input class="form-control" id="pkgDesc" placeholder="可选" />
+                        </div>
+                    </div>
+
+                    <!-- 实例包 -->
+                    <div class="row g-3 mt-1" id="pkgInstanceFields">
+                        <div class="col-lg-6">
+                            <label class="form-label">选择实例</label>
+                            <select class="form-select" id="pkgInstanceId"></select>
+                        </div>
+                        <div class="col-lg-6 d-flex align-items-end">
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" id="pkgIncludeFiles" checked />
+                                <label class="form-check-label" for="pkgIncludeFiles">包含实例工作目录文件</label>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 全项目包 -->
+                    <div class="row g-3 mt-1 d-none" id="pkgProjectFields">
+                        <div class="col-lg-6">
+                            <label class="form-label">包含的实例(可多选)</label>
+                            <select class="form-select" id="pkgProjectInstances" multiple size="5"></select>
+                        </div>
+                        <div class="col-lg-6 d-flex flex-column gap-2 justify-content-center">
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" id="pkgIncludeConfig" checked />
+                                <label class="form-check-label" for="pkgIncludeConfig">包含配置文件与面板设置</label>
+                            </div>
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" id="pkgProjectIncludeFiles" checked />
+                                <label class="form-check-label" for="pkgProjectIncludeFiles">包含实例工作目录文件</label>
+                            </div>
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" id="pkgIncludeProjectFiles" />
+                                <label class="form-check-label" for="pkgIncludeProjectFiles">包含项目本体文件(RtCli 程序与扩展)</label>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 空白实例包 -->
+                    <div class="row g-3 mt-1 d-none" id="pkgBlankFields">
+                        <div class="col-lg-4">
+                            <label class="form-label">实例标识</label>
+                            <input class="form-control" id="pkgBlankId" placeholder="如 survival" />
+                        </div>
+                        <div class="col-lg-4">
+                            <label class="form-label">显示名称</label>
+                            <input class="form-control" id="pkgBlankName" placeholder="留空与标识相同" />
+                        </div>
+                        <div class="col-lg-4">
+                            <label class="form-label">工作目录</label>
+                            <input class="form-control" id="pkgBlankWorkPath" placeholder="相对路径, 可留空" />
+                        </div>
+                        <div class="col-lg-4">
+                            <label class="form-label">Java 路径</label>
+                            <input class="form-control" id="pkgBlankJavaPath" placeholder="留空使用系统 java" />
+                        </div>
+                        <div class="col-lg-8">
+                            <label class="form-label">启动参数</label>
+                            <input class="form-control" id="pkgBlankFlags" value="-Xms1024M -Xmx1024M -jar server.jar --nogui" />
+                        </div>
+                        <div class="col-lg-3">
+                            <label class="form-label">运行模式</label>
+                            <select class="form-select" id="pkgBlankMode">
+                                <option value="RM">RM - 管理协议(推荐)</option>
+                                <option value="RUN">RUN - 子进程</option>
+                                <option value="RR">RR - 子进程 + Rcon</option>
+                                <option value="RCON">RCON - 纯远程</option>
+                            </select>
+                        </div>
+                        <div class="col-lg-3">
+                            <label class="form-label">RCON 端口</label>
+                            <input class="form-control" id="pkgBlankRconPort" type="number" value="25575" />
+                        </div>
+                        <div class="col-lg-3">
+                            <label class="form-label">RCON 密码</label>
+                            <input class="form-control" id="pkgBlankRconPassword" placeholder="留空不启用 RCON" />
+                        </div>
+                        <div class="col-lg-3">
+                            <label class="form-label">管理协议端口</label>
+                            <input class="form-control" id="pkgBlankMgmtPort" type="number" value="0" />
+                        </div>
+                        <div class="col-lg-6">
+                            <label class="form-label">管理协议密钥(40 位, 可留空由服务端生成)</label>
+                            <input class="form-control" id="pkgBlankMgmtSecret" />
+                        </div>
+                        <div class="col-lg-6 d-flex align-items-end">
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" id="pkgBlankAutoRestart" />
+                                <label class="form-check-label" for="pkgBlankAutoRestart">崩溃后自动重启(最多 3 次)</label>
+                            </div>
+                        </div>
+                        <div class="col-12">
+                            <small class="text-muted">空白包会自动生成 server.properties(管理协议/RCON) 与 eula.txt, 导入后可直接启动; 生成后可在「编辑包」中继续放入服务端文件。</small>
+                        </div>
+                    </div>
+
+                    <div class="d-flex align-items-center gap-2 mt-3">
+                        <button class="btn btn-primary" id="pkgCreateBtn" onclick="pkgCreate()">开始制作</button>
+                        <span class="text-muted small" id="pkgCreateInfo"></span>
+                    </div>
+                </div>
+
+                <!-- 包列表 -->
+                <div class="d-none" id="pkgTabList">
+                    <div class="d-flex justify-content-between align-items-center mb-2">
+                        <span class="text-muted small">已制作 / 已导入的包</span>
+                        <div class="d-flex gap-2">
+                            <button class="btn btn-sm btn-outline-secondary" onclick="pkgLoadList()">刷新</button>
+                        </div>
+                    </div>
+                    <div class="table-responsive">
+                        <table class="table table-sm align-middle">
+                            <thead>
+                                <tr><th>文件</th><th>名称</th><th>类型</th><th>大小</th><th>修改时间</th><th style="width:280px;">操作</th></tr>
+                            </thead>
+                            <tbody id="pkgListBody"><tr><td colspan="6" class="text-muted">加载中...</td></tr></tbody>
+                        </table>
+                    </div>
+                    <hr />
+                    <h6 class="text-info">导入已有包</h6>
+                    <div class="d-flex gap-2 align-items-center">
+                        <input type="file" class="form-control form-control-sm" id="pkgImportFile" accept=".zip" style="max-width:360px;" />
+                        <button class="btn btn-sm btn-outline-primary" onclick="pkgUploadImport()">上传并导入</button>
+                        <span class="text-muted small" id="pkgImportInfo"></span>
+                    </div>
+                </div>
+
+                <!-- 编辑包 -->
+                <div class="d-none" id="pkgTabEdit">
+                    <div id="pkgEditEmpty" class="text-muted">在「包列表」中点击「编辑」打开一个包。</div>
+                    <div id="pkgEditPanel" class="d-none">
+                        <div class="d-flex flex-wrap gap-2 align-items-center mb-2">
+                            <strong id="pkgEditTitle" class="me-2"></strong>
+                            <span class="text-muted small" id="pkgBreadcrumb">/</span>
+                        </div>
+                        <div class="d-flex flex-wrap gap-2 mb-2">
+                            <button class="btn btn-sm btn-outline-secondary" onclick="pkgGoUp()">返回上级</button>
+                            <button class="btn btn-sm btn-outline-primary" onclick="document.getElementById('pkgUploadFile').click()">上传文件</button>
+                            <input type="file" id="pkgUploadFile" class="d-none" onchange="pkgUploadFile(this)" />
+                            <button class="btn btn-sm btn-outline-secondary" onclick="pkgNewEntry(false)">新建文件</button>
+                            <button class="btn btn-sm btn-outline-secondary" onclick="pkgNewEntry(true)">新建文件夹</button>
+                            <button class="btn btn-sm btn-success" onclick="pkgSave()">保存包</button>
+                            <button class="btn btn-sm btn-outline-danger" onclick="pkgCloseEditor()">关闭编辑</button>
+                            <span class="text-muted small" id="pkgEditInfo"></span>
+                        </div>
+                        <div class="table-responsive">
+                            <table class="table table-sm align-middle">
+                                <thead>
+                                    <tr><th>名称</th><th>大小</th><th>修改时间</th><th style="width:300px;">操作</th></tr>
+                                </thead>
+                                <tbody id="pkgFileBody"></tbody>
+                            </table>
+                        </div>
+                        <small class="text-muted">双击文本文件可在浏览器中编辑; 所有修改都作用在临时工作副本, 点击「保存包」才会写回 zip。</small>
+                    </div>
+                </div>
+            </div>
+        </div>
     </section>
+</div>
+
+<!-- 包内文本编辑 -->
+<div id="pkgTextMask" class="d-none" style="position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:2000;">
+    <div class="card" style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:min(900px,92vw);max-height:86vh;">
+        <div class="card-header d-flex justify-content-between align-items-center">
+            <span id="pkgTextTitle" class="fw-bold">编辑文件</span>
+            <button class="btn btn-sm btn-outline-secondary" onclick="pkgCloseText()">关闭</button>
+        </div>
+        <div class="card-body">
+            <textarea id="pkgTextContent" class="form-control" style="min-height:46vh;font-family:Consolas,monospace;font-size:13px;" spellcheck="false"></textarea>
+            <div class="d-flex justify-content-between align-items-center mt-2">
+                <small class="text-muted" id="pkgTextInfo"></small>
+                <button class="btn btn-sm btn-primary" onclick="pkgSaveText()">保存文件</button>
+            </div>
+        </div>
+    </div>
 </div>
 
 <!-- 新建/编辑技能弹窗 -->
@@ -501,6 +725,7 @@
         if (view === 'automation') { if (automationSub === 'tasks') loadWorkflow(); else loadAutomation(); }
         if (view === 'rules') loadRules();
         if (view === 'blueprint') BP.refresh();
+        if (view === 'packages') pkgEnsureInit();
     }
 
     // 自动化页内部分区: tasks(任务与参数) / monitor(运行监控) / history(历史结论)
@@ -2302,5 +2527,350 @@
             addStep: addStep, removeStep: removeStep, moveStep: moveStep, onStepKind: onStepKind
         };
     })();
+
+    // === 包管理器 ===
+    const PkgState = { workspaceId: null, fileName: '', path: '', entries: [], textPath: '', tab: 'create', loaded: false };
+
+    function pkgSwitchTab(tab) {
+        PkgState.tab = tab;
+        document.querySelectorAll('#pkgTabs .feature-subtab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+        document.getElementById('pkgTabCreate').classList.toggle('d-none', tab !== 'create');
+        document.getElementById('pkgTabList').classList.toggle('d-none', tab !== 'list');
+        document.getElementById('pkgTabEdit').classList.toggle('d-none', tab !== 'edit');
+        if (tab === 'list') pkgLoadList();
+    }
+
+    function pkgEnsureInit() {
+        if (PkgState.loaded) return;
+        PkgState.loaded = true;
+        pkgLoadInstances();
+        pkgTypeChanged();
+    }
+
+    function pkgReload() {
+        pkgLoadInstances();
+        if (PkgState.tab === 'list') pkgLoadList();
+        else if (PkgState.tab === 'edit' && PkgState.workspaceId) pkgLoadDir(PkgState.path);
+    }
+
+    function pkgTypeChanged() {
+        const type = document.getElementById('pkgType').value;
+        document.getElementById('pkgInstanceFields').classList.toggle('d-none', type !== 'instance');
+        document.getElementById('pkgProjectFields').classList.toggle('d-none', type !== 'project');
+        document.getElementById('pkgBlankFields').classList.toggle('d-none', type !== 'blank');
+    }
+
+    async function pkgApi(url, options) {
+        const opts = Object.assign({ credentials: 'same-origin' }, options || {});
+        if (opts.body && !(opts.body instanceof FormData)) {
+            opts.headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+        }
+        const resp = await fetch(url, opts);
+        return await resp.json();
+    }
+
+    function pkgJoin(dir, name) {
+        return dir ? dir.replace(/\/+$/, '') + '/' + name : name;
+    }
+
+    async function pkgLoadInstances() {
+        const data = await pkgApi('/api/Packages/instances');
+        if (!data.success) { RtPanel.showToast(data.message || '读取实例失败', 'error'); return; }
+        const single = document.getElementById('pkgInstanceId');
+        const multi = document.getElementById('pkgProjectInstances');
+        single.innerHTML = '';
+        multi.innerHTML = '';
+        data.instances.forEach(i => {
+            const label = i.name + ' (' + i.identifier + ')';
+            const o1 = document.createElement('option');
+            o1.value = i.id; o1.textContent = label;
+            single.appendChild(o1);
+            const o2 = document.createElement('option');
+            o2.value = i.id; o2.textContent = label;
+            multi.appendChild(o2);
+        });
+        if (data.instances.length === 0) {
+            single.innerHTML = '<option value="">当前没有实例</option>';
+        }
+    }
+
+    async function pkgCreate() {
+        const type = document.getElementById('pkgType').value;
+        const btn = document.getElementById('pkgCreateBtn');
+        const info = document.getElementById('pkgCreateInfo');
+        if (type === 'blank' && !document.getElementById('pkgBlankId').value.trim()) {
+            RtPanel.showToast('请填写实例标识', 'warning'); return;
+        }
+
+        const payload = {
+            type,
+            instanceId: document.getElementById('pkgInstanceId').value,
+            includeFiles: type === 'project'
+                ? document.getElementById('pkgProjectIncludeFiles').checked
+                : document.getElementById('pkgIncludeFiles').checked,
+            instanceIds: Array.from(document.getElementById('pkgProjectInstances').selectedOptions).map(o => o.value),
+            includeConfig: document.getElementById('pkgIncludeConfig').checked,
+            includeProjectFiles: document.getElementById('pkgIncludeProjectFiles').checked,
+            name: document.getElementById('pkgName').value.trim(),
+            version: document.getElementById('pkgVersion').value.trim() || '1.0.0',
+            description: document.getElementById('pkgDesc').value.trim(),
+            blankId: document.getElementById('pkgBlankId').value.trim(),
+            blankName: document.getElementById('pkgBlankName').value.trim(),
+            workPath: document.getElementById('pkgBlankWorkPath').value.trim(),
+            javaPath: document.getElementById('pkgBlankJavaPath').value.trim(),
+            runFlags: document.getElementById('pkgBlankFlags').value.trim(),
+            analyzerMode: document.getElementById('pkgBlankMode').value,
+            rconPort: parseInt(document.getElementById('pkgBlankRconPort').value || '0', 10),
+            rconPassword: document.getElementById('pkgBlankRconPassword').value,
+            managementPort: parseInt(document.getElementById('pkgBlankMgmtPort').value || '0', 10),
+            managementSecret: document.getElementById('pkgBlankMgmtSecret').value.trim(),
+            autoRestart: document.getElementById('pkgBlankAutoRestart').checked
+        };
+
+        btn.disabled = true;
+        info.textContent = '正在制作, 请稍候...';
+        try {
+            const data = await pkgApi('/api/Packages/create', { method: 'POST', body: JSON.stringify(payload) });
+            if (data.success) {
+                info.textContent = '已生成: ' + data.fileName;
+                RtPanel.showToast(data.message || '制作完成', 'success');
+                pkgSwitchTab('list');
+            } else {
+                info.textContent = '';
+                RtPanel.showToast(data.message || '制作失败', 'error');
+            }
+        } catch (e) {
+            info.textContent = '';
+            RtPanel.showToast('请求失败', 'error');
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    async function pkgLoadList() {
+        const body = document.getElementById('pkgListBody');
+        body.innerHTML = '<tr><td colspan="6" class="text-muted">加载中...</td></tr>';
+        const data = await pkgApi('/api/Packages/list');
+        if (!data.success) { body.innerHTML = '<tr><td colspan="6" class="text-danger">' + (data.message || '加载失败') + '</td></tr>'; return; }
+        if (!data.entries.length) { body.innerHTML = '<tr><td colspan="6" class="text-muted">还没有包, 先在上方制作一个。</td></tr>'; return; }
+
+        body.innerHTML = '';
+        data.entries.forEach(e => {
+            const tr = document.createElement('tr');
+            const typeName = e.type === 'project' ? '全项目包' : (e.type === 'instance' ? '实例包' : '未知');
+            tr.innerHTML =
+                '<td>' + pkgEsc(e.name) + '</td>' +
+                '<td>' + pkgEsc(e.displayName || '') + '</td>' +
+                '<td>' + typeName + '</td>' +
+                '<td>' + pkgSize(e.size) + '</td>' +
+                '<td>' + pkgEsc(e.modifiedAt || '') + '</td>' +
+                '<td>' +
+                '<button class="btn btn-sm btn-outline-primary me-1" onclick="pkgOpenEditor(\'' + pkgAttr(e.name) + '\')">编辑</button>' +
+                '<button class="btn btn-sm btn-outline-success me-1" onclick="pkgImportStored(\'' + pkgAttr(e.name) + '\')">导入</button>' +
+                '<button class="btn btn-sm btn-outline-danger" onclick="pkgDeleteStored(\'' + pkgAttr(e.name) + '\')">删除</button>' +
+                '</td>';
+            body.appendChild(tr);
+        });
+    }
+
+    async function pkgOpenEditor(fileName) {
+        const data = await pkgApi('/api/Packages/open', { method: 'POST', body: JSON.stringify({ fileName }) });
+        if (!data.success) { RtPanel.showToast(data.message || '打开失败', 'error'); return; }
+        PkgState.workspaceId = data.workspaceId;
+        PkgState.fileName = data.fileName || fileName;
+        PkgState.path = '';
+        PkgState.entries = data.entries || [];
+        document.getElementById('pkgEditEmpty').classList.add('d-none');
+        document.getElementById('pkgEditPanel').classList.remove('d-none');
+        document.getElementById('pkgEditTitle').textContent = PkgState.fileName;
+        pkgSwitchTab('edit');
+        pkgRenderEntries();
+    }
+
+    async function pkgLoadDir(path) {
+        const data = await pkgApi('/api/Packages/dir?workspaceId=' + encodeURIComponent(PkgState.workspaceId) + '&path=' + encodeURIComponent(path || ''));
+        if (!data.success) { RtPanel.showToast(data.message || '读取目录失败', 'error'); return; }
+        PkgState.path = path || '';
+        PkgState.entries = data.entries || [];
+        pkgRenderEntries();
+    }
+
+    function pkgRenderEntries() {
+        const body = document.getElementById('pkgFileBody');
+        document.getElementById('pkgBreadcrumb').textContent = '/' + PkgState.path;
+        body.innerHTML = '';
+        if (!PkgState.entries.length) {
+            body.innerHTML = '<tr><td colspan="4" class="text-muted">空目录, 可上传文件或新建文件/文件夹。</td></tr>';
+            return;
+        }
+        PkgState.entries.forEach(e => {
+            const rel = pkgJoin(PkgState.path, e.name);
+            const tr = document.createElement('tr');
+            tr.innerHTML =
+                '<td>' + (e.isDir ? '📁 ' : '📄 ') + pkgEsc(e.name) + '</td>' +
+                '<td>' + (e.isDir ? '-' : pkgSize(e.size)) + '</td>' +
+                '<td>' + pkgEsc(e.modifiedAt || '') + '</td>' +
+                '<td>' +
+                (e.isDir
+                    ? '<button class="btn btn-sm btn-outline-secondary me-1" onclick="pkgLoadDir(\'' + pkgAttr(rel) + '\')">打开</button>'
+                    : '<button class="btn btn-sm btn-outline-secondary me-1" onclick="pkgOpenText(\'' + pkgAttr(rel) + '\')">编辑</button>'
+                      + '<button class="btn btn-sm btn-outline-secondary me-1" onclick="pkgDownload(\'' + pkgAttr(rel) + '\')">下载</button>') +
+                '<button class="btn btn-sm btn-outline-secondary me-1" onclick="pkgRenameEntry(\'' + pkgAttr(rel) + '\', \'' + pkgAttr(e.name) + '\')">重命名</button>' +
+                '<button class="btn btn-sm btn-outline-danger" onclick="pkgDeleteEntry(\'' + pkgAttr(rel) + '\',' + (e.isDir ? 'true' : 'false') + ')">删除</button>' +
+                '</td>';
+            if (!e.isDir) {
+                tr.ondblclick = () => pkgOpenText(rel);
+            }
+            body.appendChild(tr);
+        });
+    }
+
+    function pkgGoUp() {
+        if (!PkgState.path) { RtPanel.showToast('已在包根目录', 'warning'); return; }
+        const parts = PkgState.path.split('/');
+        parts.pop();
+        pkgLoadDir(parts.join('/'));
+    }
+
+    async function pkgUploadFile(input) {
+        if (!input.files || !input.files.length) return;
+        const file = input.files[0];
+        const form = new FormData();
+        form.append('workspaceId', PkgState.workspaceId);
+        form.append('path', PkgState.path);
+        form.append('file', file);
+        document.getElementById('pkgEditInfo').textContent = '正在上传 ' + file.name + '...';
+        try {
+            const data = await pkgApi('/api/Packages/upload', { method: 'POST', body: form });
+            document.getElementById('pkgEditInfo').textContent = data.message || '';
+            RtPanel.showToast(data.message || (data.success ? '上传完成' : '上传失败'), data.success ? 'success' : 'error');
+            if (data.success) pkgLoadDir(PkgState.path);
+        } catch { RtPanel.showToast('上传失败', 'error'); }
+        finally { input.value = ''; }
+    }
+
+    async function pkgNewEntry(isDir) {
+        const name = prompt(isDir ? '新建文件夹名称:' : '新建文件名称(如 server.properties):');
+        if (!name || !name.trim()) return;
+        const data = await pkgApi('/api/Packages/entry', {
+            method: 'POST',
+            body: JSON.stringify({ workspaceId: PkgState.workspaceId, path: pkgJoin(PkgState.path, name.trim()), isDir })
+        });
+        RtPanel.showToast(data.message || (data.success ? '已创建' : '创建失败'), data.success ? 'success' : 'error');
+        if (data.success) pkgLoadDir(PkgState.path);
+    }
+
+    async function pkgRenameEntry(rel, oldName) {
+        const name = prompt('重命名:', oldName);
+        if (!name || !name.trim() || name.trim() === oldName) return;
+        const data = await pkgApi('/api/Packages/rename', {
+            method: 'POST',
+            body: JSON.stringify({ workspaceId: PkgState.workspaceId, path: rel, newName: name.trim() })
+        });
+        RtPanel.showToast(data.message || (data.success ? '已重命名' : '重命名失败'), data.success ? 'success' : 'error');
+        if (data.success) pkgLoadDir(PkgState.path);
+    }
+
+    async function pkgDeleteEntry(rel, isDir) {
+        if (!confirm('确定删除 ' + rel + ' ?')) return;
+        const data = await pkgApi('/api/Packages/delete', {
+            method: 'POST',
+            body: JSON.stringify({ workspaceId: PkgState.workspaceId, path: rel, recursive: isDir })
+        });
+        RtPanel.showToast(data.message || (data.success ? '已删除' : '删除失败'), data.success ? 'success' : 'error');
+        if (data.success) pkgLoadDir(PkgState.path);
+    }
+
+    function pkgDownload(rel) {
+        const url = '/api/Packages/download?workspaceId=' + encodeURIComponent(PkgState.workspaceId) + '&path=' + encodeURIComponent(rel);
+        window.open(url, '_blank');
+    }
+
+    async function pkgOpenText(rel) {
+        const data = await pkgApi('/api/Packages/text?workspaceId=' + encodeURIComponent(PkgState.workspaceId) + '&path=' + encodeURIComponent(rel));
+        if (!data.success) { RtPanel.showToast(data.message || '无法编辑该文件', 'error'); return; }
+        PkgState.textPath = rel;
+        document.getElementById('pkgTextTitle').textContent = rel;
+        document.getElementById('pkgTextInfo').textContent = pkgSize(data.size);
+        document.getElementById('pkgTextContent').value = data.content || '';
+        document.getElementById('pkgTextMask').classList.remove('d-none');
+    }
+
+    function pkgCloseText() {
+        document.getElementById('pkgTextMask').classList.add('d-none');
+    }
+
+    async function pkgSaveText() {
+        const data = await pkgApi('/api/Packages/text', {
+            method: 'POST',
+            body: JSON.stringify({
+                workspaceId: PkgState.workspaceId,
+                path: PkgState.textPath,
+                content: document.getElementById('pkgTextContent').value
+            })
+        });
+        RtPanel.showToast(data.message || (data.success ? '已保存' : '保存失败'), data.success ? 'success' : 'error');
+        if (data.success) { pkgCloseText(); pkgLoadDir(PkgState.path); }
+    }
+
+    async function pkgSave() {
+        const name = prompt('保存为(留空覆盖原包):', PkgState.fileName);
+        if (name === null) return;
+        const data = await pkgApi('/api/Packages/save', {
+            method: 'POST',
+            body: JSON.stringify({ workspaceId: PkgState.workspaceId, fileName: name.trim() })
+        });
+        RtPanel.showToast(data.message || (data.success ? '已保存' : '保存失败'), data.success ? 'success' : 'error');
+        if (data.success) { PkgState.fileName = data.fileName || PkgState.fileName; document.getElementById('pkgEditTitle').textContent = PkgState.fileName; }
+    }
+
+    async function pkgCloseEditor() {
+        if (PkgState.workspaceId) {
+            await pkgApi('/api/Packages/close', { method: 'POST', body: JSON.stringify({ workspaceId: PkgState.workspaceId }) });
+        }
+        PkgState.workspaceId = null; PkgState.path = ''; PkgState.entries = [];
+        document.getElementById('pkgEditPanel').classList.add('d-none');
+        document.getElementById('pkgEditEmpty').classList.remove('d-none');
+        pkgSwitchTab('list');
+    }
+
+    async function pkgImportStored(fileName) {
+        const data = await pkgApi('/api/Packages/importStored', { method: 'POST', body: JSON.stringify({ fileName }) });
+        RtPanel.showToast(data.message || (data.success ? '导入完成' : '导入失败'), data.success ? 'success' : 'error');
+    }
+
+    async function pkgDeleteStored(fileName) {
+        if (!confirm('确定删除包 ' + fileName + ' ?')) return;
+        const data = await pkgApi('/api/Packages/deleteStored', { method: 'POST', body: JSON.stringify({ fileName }) });
+        RtPanel.showToast(data.message || (data.success ? '已删除' : '删除失败'), data.success ? 'success' : 'error');
+        if (data.success) pkgLoadList();
+    }
+
+    async function pkgUploadImport() {
+        const input = document.getElementById('pkgImportFile');
+        if (!input.files || !input.files.length) { RtPanel.showToast('请选择 zip 包', 'warning'); return; }
+        const form = new FormData();
+        form.append('file', input.files[0]);
+        document.getElementById('pkgImportInfo').textContent = '正在上传并导入...';
+        try {
+            const data = await pkgApi('/api/System/importpackage', { method: 'POST', body: form });
+            document.getElementById('pkgImportInfo').textContent = data.message || '';
+            RtPanel.showToast(data.message || (data.success ? '导入完成' : '导入失败'), data.success ? 'success' : 'error');
+            if (data.success) pkgLoadList();
+        } catch { document.getElementById('pkgImportInfo').textContent = ''; RtPanel.showToast('导入失败', 'error'); }
+        finally { input.value = ''; }
+    }
+
+    function pkgEsc(s) {
+        return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+    function pkgAttr(s) { return String(s == null ? '' : s).replace(/\\/g, '\\\\').replace(/'/g, "\\'"); }
+    function pkgSize(bytes) {
+        const n = Number(bytes || 0);
+        if (n < 1024) return n + ' B';
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+        if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+        return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+    }
 </script>
 }

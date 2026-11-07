@@ -1089,10 +1089,153 @@ namespace RtPanel.Services
             catch { MarkDisconnected(); return null; }
         }
 
+        /// <summary>上传包(分块)并让 RtCli 导入; final=true 的那一块返回导入结果</summary>
+        public async Task<SimpleResponse?> ImportPackageChunkAsync(string name, long offset, byte[] data, bool final)
+        {
+            if (_client == null || !IsConnected) return null;
+            try
+            {
+                return await _client.ImportPackageChunkAsync(new PackageChunkRequest
+                {
+                    Name = name ?? "",
+                    Offset = offset,
+                    Data = Google.Protobuf.ByteString.CopyFrom(data),
+                    Final = final
+                }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(300));
+            }
+            catch { MarkDisconnected(); return null; }
+        }
+
         public async Task<SimpleResponse?> DeleteInstanceEntryAsync(string id, string relPath, bool recursive)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.DeleteInstanceEntryAsync(new InstanceEntryRequest { Id = id ?? "", RelPath = relPath ?? "", Recursive = recursive }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(120)); }
+            catch { MarkDisconnected(); return null; }
+        }
+
+        // ===== 包管理器 =====
+
+        public async Task<PackageListResponse?> ListPackagesAsync()
+        {
+            if (_client == null || !IsConnected) return null;
+            try { return await _client.ListPackagesAsync(new Empty(), headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(15)); }
+            catch { MarkDisconnected(); return null; }
+        }
+
+        public async Task<PackageActionResponse?> CreatePackageAsync(CreatePackageRequest request)
+        {
+            if (_client == null || !IsConnected) return null;
+            try { return await _client.CreatePackageAsync(request, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(600)); }
+            catch { MarkDisconnected(); return null; }
+        }
+
+        public async Task<PackageOpenResponse?> OpenPackageEditorAsync(string fileName)
+        {
+            if (_client == null || !IsConnected) return null;
+            try { return await _client.OpenPackageEditorAsync(new PackageStoredRequest { FileName = fileName ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(120)); }
+            catch { MarkDisconnected(); return null; }
+        }
+
+        public async Task<PackageDirResponse?> ListPackageDirAsync(string workspaceId, string relPath)
+        {
+            if (_client == null || !IsConnected) return null;
+            try { return await _client.ListPackageDirAsync(new PackageDirRequest { WorkspaceId = workspaceId ?? "", RelPath = relPath ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(30)); }
+            catch { MarkDisconnected(); return null; }
+        }
+
+        public async Task<bool> DownloadPackageFileAsync(string workspaceId, string relPath, Stream output)
+        {
+            if (_client == null || !IsConnected) return false;
+            try
+            {
+                using var call = _client.DownloadPackageFile(new PackageFileRequest { WorkspaceId = workspaceId ?? "", RelPath = relPath ?? "" }, headers: GetAuthHeaders());
+                await foreach (var chunk in call.ResponseStream.ReadAllAsync())
+                {
+                    var data = chunk.Data.ToByteArray();
+                    await output.WriteAsync(data, 0, data.Length);
+                }
+                return true;
+            }
+            catch { MarkDisconnected(); return false; }
+        }
+
+        public async Task<SimpleResponse?> UploadPackageFileChunkAsync(string workspaceId, string relPath, long offset, byte[] data, bool final)
+        {
+            if (_client == null || !IsConnected) return null;
+            try
+            {
+                return await _client.UploadPackageFileChunkAsync(new PackageFileChunkRequest
+                {
+                    WorkspaceId = workspaceId ?? "",
+                    RelPath = relPath ?? "",
+                    Offset = offset,
+                    Data = Google.Protobuf.ByteString.CopyFrom(data),
+                    Final = final
+                }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(300));
+            }
+            catch { MarkDisconnected(); return null; }
+        }
+
+        public async Task<SimpleResponse?> CreatePackageEntryAsync(string workspaceId, string relPath, bool isDir)
+        {
+            if (_client == null || !IsConnected) return null;
+            try { return await _client.CreatePackageEntryAsync(new PackageCreateEntryRequest { WorkspaceId = workspaceId ?? "", RelPath = relPath ?? "", IsDir = isDir }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(60)); }
+            catch { MarkDisconnected(); return null; }
+        }
+
+        public async Task<SimpleResponse?> DeletePackageEntryAsync(string workspaceId, string relPath, bool recursive)
+        {
+            if (_client == null || !IsConnected) return null;
+            try { return await _client.DeletePackageEntryAsync(new PackageEntryRequest { WorkspaceId = workspaceId ?? "", RelPath = relPath ?? "", Recursive = recursive }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(60)); }
+            catch { MarkDisconnected(); return null; }
+        }
+
+        public async Task<SimpleResponse?> RenamePackageEntryAsync(string workspaceId, string oldPath, string newPath)
+        {
+            if (_client == null || !IsConnected) return null;
+            try { return await _client.RenamePackageEntryAsync(new PackageRenameRequest { WorkspaceId = workspaceId ?? "", OldPath = oldPath ?? "", NewPath = newPath ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(60)); }
+            catch { MarkDisconnected(); return null; }
+        }
+
+        public async Task<InstanceTextFileResponse?> ReadPackageTextFileAsync(string workspaceId, string relPath)
+        {
+            if (_client == null || !IsConnected) return null;
+            try { return await _client.ReadPackageTextFileAsync(new PackageFileRequest { WorkspaceId = workspaceId ?? "", RelPath = relPath ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(30)); }
+            catch { MarkDisconnected(); return null; }
+        }
+
+        public async Task<SimpleResponse?> WritePackageTextFileAsync(string workspaceId, string relPath, string content)
+        {
+            if (_client == null || !IsConnected) return null;
+            try { return await _client.WritePackageTextFileAsync(new PackageTextFileWriteRequest { WorkspaceId = workspaceId ?? "", RelPath = relPath ?? "", Content = content ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(60)); }
+            catch { MarkDisconnected(); return null; }
+        }
+
+        public async Task<PackageActionResponse?> SavePackageEditorAsync(string workspaceId, string fileName)
+        {
+            if (_client == null || !IsConnected) return null;
+            try { return await _client.SavePackageEditorAsync(new SavePackageRequest { WorkspaceId = workspaceId ?? "", FileName = fileName ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(300)); }
+            catch { MarkDisconnected(); return null; }
+        }
+
+        public async Task<SimpleResponse?> ClosePackageEditorAsync(string workspaceId)
+        {
+            if (_client == null || !IsConnected) return null;
+            try { return await _client.ClosePackageEditorAsync(new PackageWorkspaceRequest { WorkspaceId = workspaceId ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(30)); }
+            catch { MarkDisconnected(); return null; }
+        }
+
+        public async Task<PackageActionResponse?> ImportStoredPackageAsync(string fileName)
+        {
+            if (_client == null || !IsConnected) return null;
+            try { return await _client.ImportStoredPackageAsync(new PackageStoredRequest { FileName = fileName ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(600)); }
+            catch { MarkDisconnected(); return null; }
+        }
+
+        public async Task<SimpleResponse?> DeleteStoredPackageAsync(string fileName)
+        {
+            if (_client == null || !IsConnected) return null;
+            try { return await _client.DeleteStoredPackageAsync(new PackageStoredRequest { FileName = fileName ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(60)); }
             catch { MarkDisconnected(); return null; }
         }
 

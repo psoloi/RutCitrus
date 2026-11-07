@@ -122,6 +122,25 @@ service RtCliService {
   rpc CloneInstance (CloneInstanceRequest) returns (InstanceActionResponse);
   // 实例增强: 解压实例工作目录中的 zip 并返回第一层启动脚本(bat/cmd/sh)
   rpc ExtractInstanceArchive (ExtractArchiveRequest) returns (ExtractArchiveResponse);
+  // 包导入: 面板上传实例包或全项目包, 服务端分块落盘后导入
+  rpc ImportPackageChunk (PackageChunkRequest) returns (SimpleResponse);
+
+  // 包管理器: 列出 / 制作 / 打开编辑 / 保存 / 导入 / 删除包
+  rpc ListPackages (Empty) returns (PackageListResponse);
+  rpc CreatePackage (CreatePackageRequest) returns (PackageActionResponse);
+  rpc OpenPackageEditor (PackageStoredRequest) returns (PackageOpenResponse);
+  rpc ListPackageDir (PackageDirRequest) returns (PackageDirResponse);
+  rpc DownloadPackageFile (PackageFileRequest) returns (stream FileDataChunk);
+  rpc UploadPackageFileChunk (PackageFileChunkRequest) returns (SimpleResponse);
+  rpc CreatePackageEntry (PackageCreateEntryRequest) returns (SimpleResponse);
+  rpc DeletePackageEntry (PackageEntryRequest) returns (SimpleResponse);
+  rpc RenamePackageEntry (PackageRenameRequest) returns (SimpleResponse);
+  rpc ReadPackageTextFile (PackageFileRequest) returns (InstanceTextFileResponse);
+  rpc WritePackageTextFile (PackageTextFileWriteRequest) returns (SimpleResponse);
+  rpc SavePackageEditor (SavePackageRequest) returns (PackageActionResponse);
+  rpc ClosePackageEditor (PackageWorkspaceRequest) returns (SimpleResponse);
+  rpc ImportStoredPackage (PackageStoredRequest) returns (PackageActionResponse);
+  rpc DeleteStoredPackage (PackageStoredRequest) returns (SimpleResponse);
 }
 
 message Empty {}
@@ -652,6 +671,14 @@ message InstanceFileChunkRequest {
   bool final = 5;
 }
 
+// 包上传: offset=0 时创建临时文件; final=true 时导入并清理
+message PackageChunkRequest {
+  string name = 1;
+  int64 offset = 2;
+  bytes data = 3;
+  bool final = 4;
+}
+
 message InstanceEntryRequest {
   string id = 1;
   string rel_path = 2;
@@ -1081,4 +1108,119 @@ message UpdatePluginResponse {
   string project_title = 6;
   string download_url = 7;
   string new_file_name = 8;
+}
+
+// ===== 包管理器 =====
+message PackageInfoEntry {
+  string name = 1;           // 文件名(或目录名)
+  bool is_dir = 2;
+  string type = 3;           // instance / project / unknown
+  string display_name = 4;
+  string description = 5;
+  int64 size_bytes = 6;
+  string modified_at = 7;
+}
+
+message PackageListResponse {
+  repeated PackageInfoEntry entries = 1;
+}
+
+message CreatePackageRequest {
+  string type = 1;                    // instance / project / blank
+  string instance_id = 2;             // type=instance
+  bool include_files = 3;             // 是否包含工作目录文件
+  repeated string instance_ids = 4;   // type=project 时选择的实例
+  bool include_config = 5;            // 全项目包: 包含配置与面板设置
+  bool include_project_files = 6;     // 全项目包: 包含项目本体文件
+  string name = 7;
+  string version = 8;
+  string description = 9;
+  string author = 10;
+  // type=blank
+  string blank_id = 11;
+  string blank_name = 12;
+  string work_path = 13;
+  string java_path = 14;
+  string run_flags = 15;
+  string analyzer_mode = 16;
+  int32 rcon_port = 17;
+  string rcon_password = 18;
+  int32 management_port = 19;
+  string management_secret = 20;
+  bool auto_restart = 21;
+}
+
+message PackageActionResponse {
+  bool success = 1;
+  string message = 2;
+  string file_name = 3;
+}
+
+message PackageStoredRequest {
+  string file_name = 1;
+}
+
+message PackageWorkspaceRequest {
+  string workspace_id = 1;
+}
+
+message PackageOpenResponse {
+  bool success = 1;
+  string message = 2;
+  string workspace_id = 3;
+  string file_name = 4;
+  repeated DirEntry entries = 5;
+}
+
+message PackageDirRequest {
+  string workspace_id = 1;
+  string rel_path = 2;
+}
+
+message PackageDirResponse {
+  bool success = 1;
+  string message = 2;
+  repeated DirEntry entries = 3;
+}
+
+message PackageFileRequest {
+  string workspace_id = 1;
+  string rel_path = 2;
+}
+
+message PackageFileChunkRequest {
+  string workspace_id = 1;
+  string rel_path = 2;
+  int64 offset = 3;
+  bytes data = 4;
+  bool final = 5;
+}
+
+message PackageEntryRequest {
+  string workspace_id = 1;
+  string rel_path = 2;
+  bool recursive = 3;
+}
+
+message PackageRenameRequest {
+  string workspace_id = 1;
+  string old_path = 2;
+  string new_path = 3;
+}
+
+message PackageTextFileWriteRequest {
+  string workspace_id = 1;
+  string rel_path = 2;
+  string content = 3;
+}
+
+message SavePackageRequest {
+  string workspace_id = 1;
+  string file_name = 2;      // 留空则覆盖原包
+}
+
+message PackageCreateEntryRequest {
+  string workspace_id = 1;
+  string rel_path = 2;
+  bool is_dir = 3;
 }

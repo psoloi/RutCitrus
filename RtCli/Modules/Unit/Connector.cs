@@ -3,6 +3,7 @@ using RtCli.Grpc;
 using RtCli.Modules;
 using RtCli.Modules.Extension;
 using RtCli.Modules.Function;
+using RtCli.Modules.Function.PackageTools;
 using Spectre.Console;
 using System;
 using System.Collections.Concurrent;
@@ -131,7 +132,7 @@ namespace RtCli.Modules.Unit
                 {
                     string certPem = File.ReadAllText(certPath);
                     string keyPem = File.ReadAllText(keyPath);
-                    using var loaded = new X509Certificate2(certPath);
+                    using var loaded = X509CertificateLoader.LoadCertificateFromFile(certPath);
                     if (DateTimeOffset.UtcNow < loaded.NotAfter.AddDays(-30))
                         return new SslServerCredentials(new[] { new KeyCertificatePair(certPem, keyPem) });
                     Output.Log("gRPC 证书即将过期, 已重新生成", 2, "Connector");
@@ -1783,6 +1784,224 @@ namespace RtCli.Modules.Unit
             var (ok, msg) = Backend.WriteInstanceFileChunk(
                 request.Id ?? "", request.RelPath ?? "", request.Offset,
                 request.Data?.ToByteArray() ?? Array.Empty<byte>(), request.Final);
+            return Task.FromResult(new SimpleResponse { Success = ok, Message = msg });
+        }
+
+        /// <summary>面板上传包(分块落盘)并在最后一块导入</summary>
+        public override Task<SimpleResponse> ImportPackageChunk(PackageChunkRequest request, ServerCallContext context)
+        {
+            ValidateAuthKey(context);
+            EnsureClientTracked(context);
+
+            var name = Path.GetFileName((request.Name ?? "").Replace('\\', '/'));
+            if (string.IsNullOrWhiteSpace(name)) name = "package.zip";
+            var tempPath = Path.Combine(Path.GetTempPath(), "rtcli_pkg_" + name);
+
+            try
+            {
+                using (var fs = new FileStream(tempPath, request.Offset == 0 ? FileMode.Create : FileMode.Append, FileAccess.Write))
+                {
+                    var data = request.Data?.ToByteArray() ?? Array.Empty<byte>();
+                    if (data.Length > 0) fs.Write(data, 0, data.Length);
+                }
+
+                if (!request.Final)
+                    return Task.FromResult(new SimpleResponse { Success = true, Message = "已接收" });
+
+                var (ok, msg) = PackageImporter.Import(tempPath);
+                try { File.Delete(tempPath); } catch { /* 清理失败忽略 */ }
+                return Task.FromResult(new SimpleResponse { Success = ok, Message = msg });
+            }
+            catch (Exception ex)
+            {
+                try { File.Delete(tempPath); } catch { /* 清理失败忽略 */ }
+                return Task.FromResult(new SimpleResponse { Success = false, Message = "包导入失败: " + ex.Message });
+            }
+        }
+
+        // ===== 包管理器 =====
+
+        public override Task<PackageListResponse> ListPackages(Empty request, ServerCallContext context)
+        {
+            ValidateAuthKey(context);
+            EnsureClientTracked(context);
+            var response = new PackageListResponse();
+            foreach (var item in PackageManager.List())
+            {
+                response.Entries.Add(new PackageInfoEntry
+                {
+                    Name = item.Name,
+                    IsDir = item.IsDir,
+                    Type = item.Type,
+                    DisplayName = item.DisplayName,
+                    Description = item.Description,
+                    SizeBytes = item.SizeBytes,
+                    ModifiedAt = item.ModifiedAt
+                });
+            }
+            return Task.FromResult(response);
+        }
+
+        public override Task<PackageActionResponse> CreatePackage(CreatePackageRequest request, ServerCallContext context)
+        {
+            ValidateAuthKey(context);
+            EnsureClientTracked(context);
+
+            var blank = new InstancePackageInfo
+            {
+                Id = request.BlankId ?? "",
+                ServerName = string.IsNullOrWhiteSpace(request.BlankName) ? request.BlankId ?? "" : request.BlankName,
+                WorkPath = request.WorkPath ?? "",
+                JavaPath = request.JavaPath ?? "",
+                RunServerFlags = request.RunFlags ?? "",
+                AnalyzerMode = string.IsNullOrWhiteSpace(request.AnalyzerMode) ? "RM" : request.AnalyzerMode,
+                RconHost = "127.0.0.1",
+                RconPort = request.RconPort,
+                RconPassword = request.RconPassword ?? "",
+                ManagementHost = "localhost",
+                ManagementPort = request.ManagementPort,
+                ManagementSecret = request.ManagementSecret ?? "",
+                AutoRestart = request.AutoRestart,
+                AutoRestartMaxRetries = 3
+            };
+
+            var (ok, msg, file) = PackageManager.Create(
+                request.Type ?? "", request.InstanceId ?? "", request.IncludeFiles,
+                request.InstanceIds?.ToList() ?? new List<string>(),
+                request.IncludeConfig, request.IncludeProjectFiles,
+                request.Name ?? "", string.IsNullOrWhiteSpace(request.Version) ? "1.0.0" : request.Version,
+                request.Description ?? "", request.Author ?? "", blank);
+
+            return Task.FromResult(new PackageActionResponse { Success = ok, Message = msg, FileName = file });
+        }
+
+        public override Task<PackageOpenResponse> OpenPackageEditor(PackageStoredRequest request, ServerCallContext context)
+        {
+            ValidateAuthKey(context);
+            EnsureClientTracked(context);
+            var (ok, msg, workspaceId, entries) = PackageManager.Open(request.FileName ?? "");
+            var response = new PackageOpenResponse { Success = ok, Message = msg, WorkspaceId = workspaceId, FileName = request.FileName ?? "" };
+            foreach (var e in entries)
+                response.Entries.Add(new DirEntry { Name = e.Name, IsDir = e.IsDir, SizeBytes = e.SizeBytes, ModifiedAt = e.ModifiedAt });
+            return Task.FromResult(response);
+        }
+
+        public override Task<PackageDirResponse> ListPackageDir(PackageDirRequest request, ServerCallContext context)
+        {
+            ValidateAuthKey(context);
+            EnsureClientTracked(context);
+            var response = new PackageDirResponse { Success = true, Message = "OK" };
+            foreach (var e in PackageManager.ListDir(request.WorkspaceId ?? "", request.RelPath ?? ""))
+                response.Entries.Add(new DirEntry { Name = e.Name, IsDir = e.IsDir, SizeBytes = e.SizeBytes, ModifiedAt = e.ModifiedAt });
+            return Task.FromResult(response);
+        }
+
+        public override async Task DownloadPackageFile(PackageFileRequest request, IServerStreamWriter<FileDataChunk> responseStream, ServerCallContext context)
+        {
+            ValidateAuthKey(context);
+            EnsureClientTracked(context);
+
+            var (ok, msg, stream, _) = PackageManager.OpenForRead(request.WorkspaceId ?? "", request.RelPath ?? "");
+            if (!ok || stream == null)
+                throw new RpcException(new global::Grpc.Core.Status(StatusCode.NotFound, msg));
+
+            try
+            {
+                var buffer = new byte[256 * 1024];
+                int read;
+                while ((read = await stream.ReadAsync(buffer, 0, buffer.Length, context.CancellationToken)) > 0)
+                {
+                    await responseStream.WriteAsync(new FileDataChunk
+                    {
+                        Data = Google.Protobuf.ByteString.CopyFrom(buffer, 0, read)
+                    });
+                }
+            }
+            finally
+            {
+                stream.Dispose();
+            }
+        }
+
+        public override Task<SimpleResponse> UploadPackageFileChunk(PackageFileChunkRequest request, ServerCallContext context)
+        {
+            ValidateAuthKey(context);
+            EnsureClientTracked(context);
+            var (ok, msg) = PackageManager.WriteChunk(
+                request.WorkspaceId ?? "", request.RelPath ?? "", request.Offset,
+                request.Data?.ToByteArray() ?? Array.Empty<byte>(), request.Final);
+            return Task.FromResult(new SimpleResponse { Success = ok, Message = msg });
+        }
+
+        public override Task<SimpleResponse> CreatePackageEntry(PackageCreateEntryRequest request, ServerCallContext context)
+        {
+            ValidateAuthKey(context);
+            EnsureClientTracked(context);
+            var (ok, msg) = PackageManager.CreateEntry(request.WorkspaceId ?? "", request.RelPath ?? "", request.IsDir);
+            return Task.FromResult(new SimpleResponse { Success = ok, Message = msg });
+        }
+
+        public override Task<SimpleResponse> DeletePackageEntry(PackageEntryRequest request, ServerCallContext context)
+        {
+            ValidateAuthKey(context);
+            EnsureClientTracked(context);
+            var (ok, msg) = PackageManager.DeleteEntry(request.WorkspaceId ?? "", request.RelPath ?? "", request.Recursive);
+            return Task.FromResult(new SimpleResponse { Success = ok, Message = msg });
+        }
+
+        public override Task<SimpleResponse> RenamePackageEntry(PackageRenameRequest request, ServerCallContext context)
+        {
+            ValidateAuthKey(context);
+            EnsureClientTracked(context);
+            var (ok, msg) = PackageManager.RenameEntry(request.WorkspaceId ?? "", request.OldPath ?? "", request.NewPath ?? "");
+            return Task.FromResult(new SimpleResponse { Success = ok, Message = msg });
+        }
+
+        public override Task<InstanceTextFileResponse> ReadPackageTextFile(PackageFileRequest request, ServerCallContext context)
+        {
+            ValidateAuthKey(context);
+            EnsureClientTracked(context);
+            var (ok, msg, content, size) = PackageManager.ReadText(request.WorkspaceId ?? "", request.RelPath ?? "");
+            return Task.FromResult(new InstanceTextFileResponse { Success = ok, Message = msg, Content = content, SizeBytes = size });
+        }
+
+        public override Task<SimpleResponse> WritePackageTextFile(PackageTextFileWriteRequest request, ServerCallContext context)
+        {
+            ValidateAuthKey(context);
+            EnsureClientTracked(context);
+            var (ok, msg) = PackageManager.WriteText(request.WorkspaceId ?? "", request.RelPath ?? "", request.Content ?? "");
+            return Task.FromResult(new SimpleResponse { Success = ok, Message = msg });
+        }
+
+        public override Task<PackageActionResponse> SavePackageEditor(SavePackageRequest request, ServerCallContext context)
+        {
+            ValidateAuthKey(context);
+            EnsureClientTracked(context);
+            var (ok, msg, file) = PackageManager.Save(request.WorkspaceId ?? "", request.FileName ?? "");
+            return Task.FromResult(new PackageActionResponse { Success = ok, Message = msg, FileName = file });
+        }
+
+        public override Task<SimpleResponse> ClosePackageEditor(PackageWorkspaceRequest request, ServerCallContext context)
+        {
+            ValidateAuthKey(context);
+            EnsureClientTracked(context);
+            var (ok, msg) = PackageManager.Close(request.WorkspaceId ?? "");
+            return Task.FromResult(new SimpleResponse { Success = ok, Message = msg });
+        }
+
+        public override Task<PackageActionResponse> ImportStoredPackage(PackageStoredRequest request, ServerCallContext context)
+        {
+            ValidateAuthKey(context);
+            EnsureClientTracked(context);
+            var (ok, msg) = PackageManager.ImportStored(request.FileName ?? "");
+            return Task.FromResult(new PackageActionResponse { Success = ok, Message = msg, FileName = request.FileName ?? "" });
+        }
+
+        public override Task<SimpleResponse> DeleteStoredPackage(PackageStoredRequest request, ServerCallContext context)
+        {
+            ValidateAuthKey(context);
+            EnsureClientTracked(context);
+            var (ok, msg) = PackageManager.DeleteStored(request.FileName ?? "");
             return Task.FromResult(new SimpleResponse { Success = ok, Message = msg });
         }
 

@@ -129,6 +129,12 @@ namespace RtCli
             CommandRegistry.RegisterCliCommand("ct", Cli_ct);
             CommandRegistry.RegisterCliCommand("ct list", Cli_ct_list);
             CommandRegistry.RegisterCliPrefixCommand("ct unpack", Cli_ct_unpack);
+            CommandRegistry.RegisterCliCommand("ct import", Cli_ct_import);
+            CommandRegistry.RegisterCliPrefixCommand("ct import", Cli_ct_import_2);
+            CommandRegistry.RegisterCliCommand("ct package", Cli_ct_package);
+            CommandRegistry.RegisterCliCommand("ct package create", Cli_ct_package_create);
+            CommandRegistry.RegisterCliCommand("ct package list", Cli_ct_package_list);
+            CommandRegistry.RegisterCliPrefixCommand("ct package import", Cli_ct_package_import);
         }
 
         /// <summary>cmd == 'rt'</summary>
@@ -1243,6 +1249,8 @@ namespace RtCli
             Output.Log(I18n.Get("prog_ct_desc"), 1, ThisProgramName);
             Output.Log(I18n.Get("prog_ct_list_desc"), 1, ThisProgramName);
             Output.Log(I18n.Get("prog_ct_unpack_desc"), 1, ThisProgramName);
+            Output.Log(I18n.Get("prog_ct_import_desc"), 1, ThisProgramName);
+            Modules.Function.PackageWizard.ShowHelp();
             return CommandRegistry.CliOutcome.Handled;
         }
 
@@ -1258,6 +1266,68 @@ namespace RtCli
         {
             string resourceName = cmd.Substring("ct unpack ".Length).Trim();
             ContentManager.UnpackEmbeddedResource(resourceName);
+            return CommandRegistry.CliOutcome.Handled;
+        }
+
+        /// <summary>cmd == 'ct import' (无参数: 交互式输入包路径)</summary>
+        private static CommandRegistry.CliOutcome Cli_ct_import(string cmd)
+        {
+            var path = AnsiConsole.Ask<string>("请输入包路径([grey]支持 .zip 或已解压目录[/]):").Trim().Trim('"');
+            RunPackageImport(path);
+            return CommandRegistry.CliOutcome.Handled;
+        }
+
+        /// <summary>cmd.StartsWith('ct import ')</summary>
+        private static CommandRegistry.CliOutcome Cli_ct_import_2(string cmd)
+        {
+            var path = cmd.Substring("ct import".Length).Trim().Trim('"');
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                Output.Log("用法: ct import <包路径>", 1, ThisProgramName);
+                return CommandRegistry.CliOutcome.Handled;
+            }
+            RunPackageImport(path);
+            return CommandRegistry.CliOutcome.Handled;
+        }
+
+        private static void RunPackageImport(string path)
+        {
+            Output.Log($"正在导入包: {path}", 1, "Package");
+            var (ok, msg) = Modules.Function.PackageImporter.Import(path);
+            Output.Log(msg, ok ? 1 : 3, "Package");
+        }
+
+        /// <summary>cmd == 'ct package'</summary>
+        private static CommandRegistry.CliOutcome Cli_ct_package(string cmd)
+        {
+            Modules.Function.PackageWizard.RunCreateWizard();
+            return CommandRegistry.CliOutcome.Handled;
+        }
+
+        /// <summary>cmd == 'ct package create'</summary>
+        private static CommandRegistry.CliOutcome Cli_ct_package_create(string cmd)
+        {
+            Modules.Function.PackageWizard.RunCreateWizard();
+            return CommandRegistry.CliOutcome.Handled;
+        }
+
+        /// <summary>cmd == 'ct package list'</summary>
+        private static CommandRegistry.CliOutcome Cli_ct_package_list(string cmd)
+        {
+            Modules.Function.PackageWizard.ListPackages();
+            return CommandRegistry.CliOutcome.Handled;
+        }
+
+        /// <summary>cmd.StartsWith('ct package import ')</summary>
+        private static CommandRegistry.CliOutcome Cli_ct_package_import(string cmd)
+        {
+            var name = cmd.Substring("ct package import".Length).Trim().Trim('"');
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                Output.Log("用法: ct package import <包名|路径>", 1, ThisProgramName);
+                return CommandRegistry.CliOutcome.Handled;
+            }
+            Modules.Function.PackageWizard.ImportPackage(name);
             return CommandRegistry.CliOutcome.Handled;
         }
     }

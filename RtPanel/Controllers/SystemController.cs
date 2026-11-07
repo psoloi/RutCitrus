@@ -233,5 +233,43 @@ namespace RtPanel.Controllers
                 return Ok(new { success = false, message = $"检查更新失败: {ex.Message}" });
             }
         }
+
+        /// <summary>
+        /// 导入包: 分块上传到 RtCli 并由服务端导入(支持实例包与全项目包)。
+        /// </summary>
+        [HttpPost("importpackage")]
+        [RequestSizeLimit(2L * 1024 * 1024 * 1024)]
+        [RequestFormLimits(MultipartBodyLengthLimit = 2L * 1024 * 1024 * 1024)]
+        public async Task<IActionResult> ImportPackage(IFormFile file)
+        {
+            if (!_client.IsConnected)
+                return Ok(new { success = false, message = "未连接到服务器" });
+            if (file == null || file.Length == 0)
+                return Ok(new { success = false, message = "请选择要导入的包文件" });
+
+            const int chunkSize = 512 * 1024;
+            var buffer = new byte[chunkSize];
+            long offset = 0;
+
+            using var stream = file.OpenReadStream();
+            while (true)
+            {
+                var read = await stream.ReadAsync(buffer, 0, buffer.Length);
+                if (read <= 0) break;
+
+                var chunk = buffer.AsSpan(0, read).ToArray();
+                var isFinal = stream.Position >= stream.Length;
+                var resp = await _client.ImportPackageChunkAsync(file.FileName, offset, chunk, isFinal);
+
+                if (resp == null)
+                    return Ok(new { success = false, message = "上传中断: 与服务器的连接已断开" });
+                if (isFinal)
+                    return Ok(new { success = resp.Success, message = resp.Message });
+
+                offset += read;
+            }
+
+            return Ok(new { success = false, message = "包内容为空, 无法导入" });
+        }
     }
 }

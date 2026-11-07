@@ -31,13 +31,14 @@
                         <div class="d-flex justify-content-between align-items-center">
                             <div>
                                 <strong>主题风格</strong>
-                                <small class="text-muted d-block">经典默认 / 北欧极简 / 深空蓝运维 / Stripe 式克制</small>
+                                <small class="text-muted d-block">经典默认 / 北欧极简 / 深空蓝运维 / Stripe 式克制 / 暖风纸张</small>
                             </div>
                             <select class="form-select form-select-sm" id="themeStyleSetting" style="width:auto;" onchange="saveThemeStyle()">
                                 <option value="classic">经典默认风格</option>
                                 <option value="nordic">北欧极简风格</option>
                                 <option value="space">深空蓝运维风格</option>
                                 <option value="stripe">Stripe式克制风格</option>
+                                <option value="warm">暖风主题</option>
                             </select>
                         </div>
                     </div>
@@ -183,6 +184,24 @@
             </div>
         </div>
 
+        <!-- 包 -->
+        <h6 class="text-info mb-3">包</h6>
+        <div class="row g-3 mb-4">
+            <div class="col-12">
+                <div class="card stat-card">
+                    <div class="card-body">
+                        <strong>导入全项目包</strong>
+                        <small class="text-muted d-block">选择由 ct package 或面板「包管理器」生成的全项目包 (.zip)，上传后由 RtCli 还原配置、实例与设置；覆盖前会自动备份原配置。</small>
+                        <div class="d-flex gap-2 mt-3 flex-wrap align-items-center">
+                            <input type="file" class="form-control form-control-sm" id="projectPackageFile" accept=".zip" style="max-width:420px;" />
+                            <button class="btn btn-sm btn-outline-primary" id="importProjectPackageBtn" onclick="importProjectPackage()">上传并导入</button>
+                            <small class="text-muted" id="importProjectPackageInfo"></small>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
         <!-- 关于 -->
         <h6 class="text-info mb-3">关于</h6>
         <div class="card stat-card">
@@ -234,7 +253,7 @@
         document.getElementById('settingsThemeBtn').textContent = current === 'light' ? '暗色' : '亮色';
     }
 
-    // 主题风格(经典默认 / 北欧极简 / 深空蓝运维 / Stripe式克制)
+    // 主题风格(经典默认 / 北欧极简 / 深空蓝运维 / Stripe式克制 / 暖风)
     function applyThemeStyle(style) {
         const value = style || 'classic';
         document.documentElement.setAttribute('data-style', value);
@@ -345,6 +364,39 @@
     function showToast(msg) {
         if (window.RtPanel && RtPanel.showToast) { RtPanel.showToast(msg, 'success'); return; }
         alert(msg);
+    }
+
+    // 上传全项目包并由 RtCli 导入
+    async function importProjectPackage() {
+        const input = document.getElementById('projectPackageFile');
+        const info = document.getElementById('importProjectPackageInfo');
+        const btn = document.getElementById('importProjectPackageBtn');
+        if (!input.files || input.files.length === 0) {
+            showToast('请先选择 .zip 全项目包');
+            return;
+        }
+        const file = input.files[0];
+        if (!confirm(`确定导入全项目包 ${file.name} ?\n包内配置文件会覆盖目标中的同名文件(导入前自动备份)。`)) return;
+
+        const fd = new FormData();
+        fd.append('file', file);
+        btn.disabled = true;
+        btn.textContent = '上传中...';
+        info.textContent = '';
+        info.className = 'text-muted';
+        try {
+            const resp = await fetch('/api/system/importpackage', { method: 'POST', body: fd }).then(r => r.json());
+            info.textContent = resp.message || '';
+            info.className = resp.success ? 'text-success' : 'text-danger';
+            showToast(resp.success ? '导入完成' : (resp.message || '导入失败'));
+        } catch {
+            info.textContent = '上传失败';
+            info.className = 'text-danger';
+            showToast('上传失败');
+        } finally {
+            btn.disabled = false;
+            btn.textContent = '上传并导入';
+        }
     }
 
     // 检查连接状态

@@ -100,6 +100,15 @@ namespace RtCli.Modules.Function
                 new("[white].group set <服务器标识> <群组ID>[/]", "设置服务器到某群组"),
                 new("[white].group unset <服务器标识>[/]", "解除服务器群组设置"),
                 new("[white].group build[/]", "自动构建群组向导"),
+                new("[green]ct[/]", "客户端工具/包管理 (输入 ct 查看子命令)", true),
+                new("[white]ct list[/]", "列出内嵌资源(客户端文件)"),
+                new("[white]ct unpack <资源名>[/]", "解包指定内嵌资源"),
+                new("[white]ct import[/]", "交互式输入包路径并导入"),
+                new("[white]ct import <包路径>[/]", "导入实例包或全项目包(.zip 或已解压目录)"),
+                new("[green]ct package[/]", "打开包制作向导(实例包/全项目包/空白实例包)", true),
+                new("[white]ct package create[/]", "直接进入包制作向导(同 ct package)"),
+                new("[white]ct package list[/]", "列出 Content/Data/packages 中已制作的包"),
+                new("[white]ct package import <包名|路径>[/]", "导入已制作的包"),
                 new("[green]/<命令>[/]", "发送命令到MC服务端", true),
             };
         }
