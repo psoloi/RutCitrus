@@ -69,6 +69,8 @@ namespace RtCli.Modules.Unit
             CommandRegistry.RegisterPanelCommand(".ai run", AiRunUsage);
             CommandRegistry.RegisterPanelPrefixCommand(".ai clear", AiClear);
             CommandRegistry.RegisterPanelCommand(".ai clear", AiClearAll);
+            CommandRegistry.RegisterPanelPrefixCommand(".ai approve", AiApprove, needsLock: false);
+            CommandRegistry.RegisterPanelCommand(".ai approve", AiApproveUsage, needsLock: false);
 
             // ---- .auto 系列 ----
             CommandRegistry.RegisterPanelCommand(".auto", AutoRoot, needsLock: false);
@@ -381,10 +383,19 @@ namespace RtCli.Modules.Unit
 
         private static (bool Success, string Result, string? PanelText) AiRoot(string arg)
         {
-            const string msg = ".ai 命令: start/stop/list/reload/run <任务名>/clear [任务名|all]";
+            const string msg = ".ai 命令: start/stop/list/reload/run <任务名>/clear [任务名|all]/approve <令牌>";
             Output.Log(msg, 1, "Backend");
             return (true, msg, null);
         }
+
+        private static (bool Success, string Result, string? PanelText) AiApprove(string arg)
+        {
+            bool ok = Intelligence.AiTools.DangerousApproval.Approve(arg.Trim(), out string message);
+            return (ok, message, null);
+        }
+
+        private static (bool Success, string Result, string? PanelText) AiApproveUsage(string arg)
+            => (true, "用法: .ai approve <令牌> (批准 AI 危险操作, 令牌由 AI 拒绝提示给出)", null);
 
         private static (bool Success, string Result, string? PanelText) AiStart(string arg)
         {

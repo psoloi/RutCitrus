@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
@@ -28,11 +29,12 @@ namespace RtCli.Modules.Function
         public const long MaxAssemblySizeBytes = 64L * 1024 * 1024;
 
         /// <summary>
-        /// 是否强制要求扩展已数字签名(默认 false)。
-        /// false: 未签名放行(仅记录警告), 已签名但校验失败仍拦截;
+        /// 是否强制要求扩展已数字签名(默认 true, 即未签名扩展一律拒绝加载)。
+        /// false: 未签名放行(仅记录警告), 但已签名但校验失败仍拦截;
         /// true : 未签名直接拒绝加载。
+        /// 可由 config.yml 的 extension_require_signature 覆盖(见 ApplySecurityPolicy)。
         /// </summary>
-        public static bool RequireSignature { get; set; } = false;
+        public static bool RequireSignature { get; set; } = true;
 
         /// <summary>
         /// 受信任发布者指纹白名单(SHA256, 十六进制, 不区分大小写)。
@@ -40,6 +42,45 @@ namespace RtCli.Modules.Function
         /// </summary>
         public static HashSet<string> TrustedPublisherThumbprints { get; } =
             new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// 从 config.yml 应用扩展安全策略(签名强制开关 + 发布者指纹白名单)。
+        /// 配置缺失/读取异常时保持安全默认值(强制签名), 不因配置错误而放宽。
+        /// </summary>
+        public static void ApplySecurityPolicy()
+        {
+            try
+            {
+                var app = Unit.Config.App;
+                if (app == null) return;
+
+                RequireSignature = app.ExtensionRequireSignature;
+
+                TrustedPublisherThumbprints.Clear();
+                if (app.ExtensionTrustedPublishers != null)
+                {
+                    foreach (var raw in app.ExtensionTrustedPublishers)
+                    {
+                        if (string.IsNullOrWhiteSpace(raw)) continue;
+                        // 允许 "sha256:ABCD..." 前缀与分隔符写法
+                        string normalized = raw.Trim();
+                        int colon = normalized.IndexOf(':');
+                        if (colon >= 0) normalized = normalized[(colon + 1)..];
+                        normalized = normalized.Replace(" ", "").Replace("-", "");
+                        if (normalized.Length > 0)
+                            TrustedPublisherThumbprints.Add(normalized);
+                    }
+                }
+
+                Output.Debug($"扩展安全策略: 强制签名={RequireSignature}, 受信任发布者={TrustedPublisherThumbprints.Count}", "Validator");
+            }
+            catch (Exception ex)
+            {
+                // 配置异常时保持默认的强制签名策略(fail-close)
+                RequireSignature = true;
+                Output.Debug($"读取扩展安全策略失败, 使用默认强制签名策略: {ex.Message}", "Validator");
+            }
+        }
 
         /// <summary>被禁止的程序集名称, 防止用同名 DLL 伪装/替换宿主或框架程序集。</summary>
         private static readonly HashSet<string> BlockedAssemblyNames = new(StringComparer.OrdinalIgnoreCase)
@@ -204,34 +245,171 @@ namespace RtCli.Modules.Function
 
         // ==================== 数字签名 ====================
 
+        /// <summary>WinVerifyTrust 返回码: 文件未签名</summary>
+        private const int TRUST_E_NOSIGNATURE = unchecked((int)0x800B0100);
+        /// <summary>WinVerifyTrust 返回码: 文件内容与签名摘要不一致(被篡改)</summary>
+        private const int TRUST_E_BAD_DIGEST = unchecked((int)0x80096010);
+
+        private static readonly Guid WINTRUST_ACTION_GENERIC_VERIFY_V2 =
+            new("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WINTRUST_FILE_INFO
+        {
+            public int cbStruct;
+            public IntPtr pcwszFilePath;
+            public IntPtr hFile;
+            public IntPtr pgKnownSubject;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WINTRUST_DATA
+        {
+            public int cbStruct;
+            public IntPtr pPolicyCallbackData;
+            public IntPtr pSIPClientData;
+            public int dwUIChoice;
+            public int fdwRevocationChecks;
+            public int dwUnionChoice;
+            public IntPtr pFile;
+            public int dwStateAction;
+            public IntPtr hWVTStateData;
+            public IntPtr pwszURLReference;
+            public int dwProvFlags;
+            public int dwUIContext;
+            public IntPtr pSignatureSettings;
+        }
+
+        [DllImport("wintrust.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+        private static extern int WinVerifyTrust(IntPtr hwnd, [MarshalAs(UnmanagedType.LPStruct)] Guid pgActionID, IntPtr pWVTData);
+
         /// <summary>
-        /// Authenticode 数字签名校验。
-        /// 已签名 → 校验证书链, 失败则拒绝; 未签名 → 由 RequireSignature 决定;
-        /// 非 Windows 平台不支持 Authenticode, 跳过签名校验(其余校验仍生效)。
+        /// 调用 WinVerifyTrust 执行完整 Authenticode 校验(文件摘要完整性 + 证书链信任)。
+        /// 仅提取签名证书而不校验摘要无法发现文件被篡改, 因此必须走系统信任提供程序。
+        /// 返回 0 表示签名有效; TRUST_E_NOSIGNATURE 表示未签名; 其余为校验失败。
+        /// </summary>
+        private static int VerifyAuthenticode(string file)
+        {
+            const int WTD_UI_NONE = 2;
+            const int WTD_REVOKE_NONE = 0;
+            const int WTD_CHOICE_FILE = 1;
+            const int WTD_STATEACTION_VERIFY = 1;
+            const int WTD_STATEACTION_CLOSE = 2;
+            const int WTD_CACHE_ONLY_URL_RETRIEVAL = 0x00001000;
+
+            IntPtr filePathPtr = IntPtr.Zero;
+            IntPtr fileInfoPtr = IntPtr.Zero;
+            IntPtr dataPtr = IntPtr.Zero;
+            try
+            {
+                filePathPtr = Marshal.StringToHGlobalUni(file);
+
+                var fileInfo = new WINTRUST_FILE_INFO
+                {
+                    cbStruct = Marshal.SizeOf<WINTRUST_FILE_INFO>(),
+                    pcwszFilePath = filePathPtr,
+                    hFile = IntPtr.Zero,
+                    pgKnownSubject = IntPtr.Zero
+                };
+                fileInfoPtr = Marshal.AllocHGlobal(Marshal.SizeOf<WINTRUST_FILE_INFO>());
+                Marshal.StructureToPtr(fileInfo, fileInfoPtr, false);
+
+                var data = new WINTRUST_DATA
+                {
+                    cbStruct = Marshal.SizeOf<WINTRUST_DATA>(),
+                    pPolicyCallbackData = IntPtr.Zero,
+                    pSIPClientData = IntPtr.Zero,
+                    dwUIChoice = WTD_UI_NONE,
+                    fdwRevocationChecks = WTD_REVOKE_NONE,
+                    dwUnionChoice = WTD_CHOICE_FILE,
+                    pFile = fileInfoPtr,
+                    dwStateAction = WTD_STATEACTION_VERIFY,
+                    hWVTStateData = IntPtr.Zero,
+                    pwszURLReference = IntPtr.Zero,
+                    dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL,
+                    dwUIContext = 0,
+                    pSignatureSettings = IntPtr.Zero
+                };
+                dataPtr = Marshal.AllocHGlobal(Marshal.SizeOf<WINTRUST_DATA>());
+                Marshal.StructureToPtr(data, dataPtr, false);
+
+                int status = WinVerifyTrust(IntPtr.Zero, WINTRUST_ACTION_GENERIC_VERIFY_V2, dataPtr);
+
+                // 关闭验证状态, 释放 WinVerifyTrust 内部句柄
+                data.dwStateAction = WTD_STATEACTION_CLOSE;
+                Marshal.StructureToPtr(data, dataPtr, false);
+                WinVerifyTrust(IntPtr.Zero, WINTRUST_ACTION_GENERIC_VERIFY_V2, dataPtr);
+
+                return status;
+            }
+            finally
+            {
+                if (dataPtr != IntPtr.Zero) Marshal.FreeHGlobal(dataPtr);
+                if (fileInfoPtr != IntPtr.Zero) Marshal.FreeHGlobal(fileInfoPtr);
+                if (filePathPtr != IntPtr.Zero) Marshal.FreeHGlobal(filePathPtr);
+            }
+        }
+
+        /// <summary>
+        /// Authenticode 数字签名校验(默认强制: 未签名一律拒绝)。
+        /// 已签名 → 必须通过摘要完整性 + 证书链校验, 且为代码签名证书、命中发布者白名单(若配置);
+        /// 未签名 → 由 RequireSignature 决定; 任何校验异常一律拒绝(fail-close);
+        /// 非 Windows 平台不支持 Authenticode, 强制签名策略下直接拒绝加载。
         /// </summary>
         public static bool ValidateSignature(string file, out string reason)
         {
             reason = "";
-            if (!OperatingSystem.IsWindows())
-                return true;
 
+            if (!OperatingSystem.IsWindows())
+            {
+                if (RequireSignature)
+                {
+                    reason = "当前平台不支持 Authenticode 签名校验, 已按强制签名策略拒绝加载";
+                    return false;
+                }
+                Output.Debug("当前平台不支持 Authenticode 签名校验, 按当前策略放行", "Validator");
+                return true;
+            }
+
+            int status;
+            try
+            {
+                status = VerifyAuthenticode(file);
+            }
+            catch (Exception ex)
+            {
+                // 校验本身异常(如系统组件缺失): 一律拒绝, 不因环境异常放行未验证的文件
+                reason = $"签名校验失败: {ex.Message}";
+                return false;
+            }
+
+            if (status == TRUST_E_NOSIGNATURE)
+            {
+                // 文件未签名
+                if (RequireSignature)
+                {
+                    reason = "扩展未数字签名, 已按策略拒绝加载";
+                    return false;
+                }
+                Output.Debug("扩展未数字签名, 按当前策略(RequireSignature=false)放行", "Validator");
+                return true;
+            }
+
+            if (status != 0)
+            {
+                reason = status == TRUST_E_BAD_DIGEST
+                    ? "数字签名无效(文件内容与签名摘要不一致, 疑似被篡改)"
+                    : $"数字签名无效(WinVerifyTrust=0x{status:X8})";
+                return false;
+            }
+
+            // 摘要与证书链均有效: 进一步约束签名证书用途与发布者
             try
             {
 #pragma warning disable SYSLIB0057 // Authenticode 签名的 PE 文件没有 X509CertificateLoader 等价 API
                 using var signer = X509Certificate.CreateFromSignedFile(file);
 #pragma warning restore SYSLIB0057
                 using var cert = X509CertificateLoader.LoadCertificate(signer.GetRawCertData());
-                using var chain = new X509Chain();
-                chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-                chain.ChainPolicy.RevocationFlag = X509RevocationFlag.ExcludeRoot;
-                chain.ChainPolicy.VerificationFlags = X509VerificationFlags.NoFlag;
-                chain.ChainPolicy.UrlRetrievalTimeout = TimeSpan.FromSeconds(10);
-
-                if (!chain.Build(cert))
-                {
-                    reason = "数字签名无效(证书链校验失败)";
-                    return false;
-                }
 
                 // 必须是代码签名证书(EKU: 1.3.6.1.5.5.7.3.3), 排除普通 TLS/客户端证书签名的 DLL
                 bool hasCodeSigningEku = cert.Extensions
@@ -257,26 +435,10 @@ namespace RtCli.Modules.Function
 
                 return true;
             }
-            catch (CryptographicException)
-            {
-                // 文件未签名
-                if (RequireSignature)
-                {
-                    reason = "扩展未数字签名, 已按策略拒绝加载";
-                    return false;
-                }
-                Output.Debug("扩展未数字签名, 按当前策略(RequireSignature=false)放行", "Validator");
-                return true;
-            }
             catch (Exception ex)
             {
-                // 签名校验本身异常(如系统不支持): 默认不因此拦截, 交由其他校验兜底
-                if (RequireSignature)
-                {
-                    reason = $"签名校验失败: {ex.Message}";
-                    return false;
-                }
-                return true;
+                reason = $"签名证书解析失败: {ex.Message}";
+                return false;
             }
         }
 

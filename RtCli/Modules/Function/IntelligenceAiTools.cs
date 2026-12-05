@@ -73,17 +73,23 @@ namespace RtCli.Modules.Function
                 return result.Substring(0, MaxToolResultChars) + $"\n…[结果已截断, 原长度 {result.Length} 字符]";
             }
 
-            /// <summary>危险工具二次确认: modify_file/run_command/run_script 需显式 confirm=true</summary>
+            /// <summary>危险工具清单: 这些工具必须获得操作者人工批准后才能执行</summary>
+            private static bool IsDangerousTool(string toolName)
+                => toolName == "modify_file" || toolName == "run_command" || toolName == "run_script";
+
+            /// <summary>
+            /// 危险工具人工确认: modify_file/run_command/run_script 必须由操作者显式批准。
+            /// 模型自行传入的 confirm 参数不再作为授权依据(模型可以随意自证"已确认"),
+            /// 改为: 首次调用被拒绝并登记待批准项, 操作者在控制台/面板执行 ".ai approve 令牌" 后,
+            /// 模型以相同参数重试才会真正执行; 批准与"工具名+参数指纹"绑定且一次性有效。
+            /// </summary>
             private static string? CheckDangerousToolConfirm(string toolName, JObject args)
             {
-                if (toolName != "modify_file" && toolName != "run_command" && toolName != "run_script")
+                if (!IsDangerousTool(toolName))
                     return null;
 
-                if (args["confirm"]?.ToObject<bool>() == true)
-                    return null;
-
-                // run_command: 禁止命令与"系统命令默认关闭"属于硬性安全拦截, 应在二次确认之前直接判定,
-                // 与 Tool_RunCommand 内的校验同源, 避免模型用"未确认"绕过安全检查而只收到泛化的危险操作提示。
+                // run_command: 禁止命令与"系统命令默认关闭"属于硬性安全拦截, 无论是否已获人工批准都必须判定,
+                // 与 Tool_RunCommand 内的校验同源, 避免模型用"已批准"绕过安全检查。
                 if (toolName == "run_command")
                 {
                     string? command = args["command"]?.ToString();
@@ -103,7 +109,187 @@ namespace RtCli.Modules.Function
                     }
                 }
 
-                return $"[拒绝] {toolName} 属于危险操作, 需在参数中提供 \"confirm\": true 二次确认后重试。";
+                // 已获人工批准(同一工具+同一参数)则放行, 并消费该批准(一次性)
+                if (DangerousApproval.TryConsume(toolName, args))
+                    return null;
+
+                string token = DangerousApproval.Request(toolName, args);
+                return $"[拒绝] {toolName} 属于危险操作, 需要操作者人工确认后才能执行。"
+                     + $"请把以下令牌告知管理员, 由其在 RtCli 控制台或面板执行: .ai approve {token} "
+                     + $"(批准后请以完全相同的参数重新调用本工具; 批准仅对本次参数生效且一次性有效)。";
+            }
+
+            /// <summary>
+            /// 危险工具人工批准登记表: 令牌由服务端随机生成, 模型无法自行构造;
+            /// 批准与"工具名+参数指纹"绑定, 有效期 10 分钟, 消费一次后即失效。
+            /// </summary>
+            internal static class DangerousApproval
+            {
+                private const int MaxPending = 32;
+                private const int TokenLength = 8;
+                private const string TokenAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+                private static readonly TimeSpan Ttl = TimeSpan.FromMinutes(10);
+                private static readonly object Lock = new();
+                private static readonly Dictionary<string, Pending> Items = new(StringComparer.OrdinalIgnoreCase);
+
+                private sealed class Pending
+                {
+                    public string Tool = "";
+                    public string ArgsHash = "";
+                    public string Summary = "";
+                    public DateTime CreatedAt;
+                    public bool Approved;
+                }
+
+                /// <summary>工具名+参数指纹(忽略 confirm 字段), 用于把批准绑定到具体调用</summary>
+                public static string ComputeArgsHash(string toolName, JObject args)
+                {
+                    var clone = (JObject)args.DeepClone();
+                    clone.Remove("confirm");
+                    var ordered = new JObject();
+                    foreach (var p in clone.Properties().OrderBy(p => p.Name, StringComparer.Ordinal))
+                        ordered[p.Name] = p.Value;
+
+                    byte[] raw = Encoding.UTF8.GetBytes(toolName + "|" + ordered.ToString(Newtonsoft.Json.Formatting.None));
+                    byte[] hash = System.Security.Cryptography.SHA256.HashData(raw);
+                    return Convert.ToHexString(hash);
+                }
+
+                /// <summary>登记待批准项并返回令牌(同一调用重复请求时复用原令牌)</summary>
+                public static string Request(string toolName, JObject args)
+                {
+                    string argsHash = ComputeArgsHash(toolName, args);
+                    lock (Lock)
+                    {
+                        Prune();
+
+                        // 相同调用重复请求: 复用已有令牌, 避免刷屏与令牌泛滥
+                        foreach (var kv in Items)
+                        {
+                            if (kv.Value.Tool == toolName && kv.Value.ArgsHash == argsHash)
+                                return kv.Key;
+                        }
+
+                        // 超出上限时淘汰最早的未批准项
+                        if (Items.Count >= MaxPending)
+                        {
+                            var oldest = Items.Where(kv => !kv.Value.Approved)
+                                              .OrderBy(kv => kv.Value.CreatedAt)
+                                              .FirstOrDefault();
+                            if (!string.IsNullOrEmpty(oldest.Key)) Items.Remove(oldest.Key);
+                            else Items.Clear();
+                        }
+
+                        string token = NewToken();
+                        Items[token] = new Pending
+                        {
+                            Tool = toolName,
+                            ArgsHash = argsHash,
+                            Summary = Summarize(toolName, args),
+                            CreatedAt = DateTime.UtcNow,
+                            Approved = false
+                        };
+                        Log($"危险操作待人工批准: {toolName} 令牌={token}", 2);
+                        return token;
+                    }
+                }
+
+                /// <summary>操作者批准指定令牌</summary>
+                public static bool Approve(string token, out string message)
+                {
+                    message = "";
+                    if (string.IsNullOrWhiteSpace(token))
+                    {
+                        message = "缺少令牌";
+                        return false;
+                    }
+
+                    lock (Lock)
+                    {
+                        Prune();
+                        if (!Items.TryGetValue(token.Trim(), out var item))
+                        {
+                            message = $"未找到待批准项: {token}(可能已过期或已被使用)";
+                            return false;
+                        }
+
+                        item.Approved = true;
+                        message = $"已批准: {item.Tool} {item.Summary}(模型以相同参数重试时生效, 一次性)";
+                        Log($"危险操作已获人工批准: {item.Tool} 令牌={token}", 1);
+                        return true;
+                    }
+                }
+
+                /// <summary>若存在匹配且已批准、仍在有效期内的项则消费它(一次性)</summary>
+                public static bool TryConsume(string toolName, JObject args)
+                {
+                    string argsHash = ComputeArgsHash(toolName, args);
+                    lock (Lock)
+                    {
+                        Prune();
+                        string? hit = null;
+                        foreach (var kv in Items)
+                        {
+                            if (kv.Value.Approved && kv.Value.Tool == toolName && kv.Value.ArgsHash == argsHash)
+                            {
+                                hit = kv.Key;
+                                break;
+                            }
+                        }
+
+                        if (hit == null) return false;
+                        Items.Remove(hit);
+                        Log($"危险操作使用人工批准执行: {toolName}", 1);
+                        return true;
+                    }
+                }
+
+                /// <summary>列出当前待批准项(令牌/工具/摘要/状态)</summary>
+                public static List<string> List()
+                {
+                    var result = new List<string>();
+                    lock (Lock)
+                    {
+                        Prune();
+                        foreach (var kv in Items.OrderBy(kv => kv.Value.CreatedAt))
+                        {
+                            string state = kv.Value.Approved ? "已批准" : "待批准";
+                            result.Add($"{kv.Key}  [{state}]  {kv.Value.Tool}  {kv.Value.Summary}");
+                        }
+                    }
+                    return result;
+                }
+
+                private static void Prune()
+                {
+                    var now = DateTime.UtcNow;
+                    var expired = Items.Where(kv => now - kv.Value.CreatedAt > Ttl).Select(kv => kv.Key).ToList();
+                    foreach (var key in expired) Items.Remove(key);
+                }
+
+                private static string NewToken()
+                {
+                    var chars = new char[TokenLength];
+                    for (int i = 0; i < chars.Length; i++)
+                        chars[i] = TokenAlphabet[System.Security.Cryptography.RandomNumberGenerator.GetInt32(TokenAlphabet.Length)];
+                    return new string(chars);
+                }
+
+                /// <summary>生成便于人工核对的参数摘要(不含完整文件内容)</summary>
+                private static string Summarize(string toolName, JObject args)
+                {
+                    try
+                    {
+                        return toolName switch
+                        {
+                            "run_command" => $"command={args["command"]?.ToString()}",
+                            "modify_file" => $"path={args["path"]?.ToString()}, content={args["content"]?.ToString()?.Length ?? 0}字符",
+                            "run_script" => $"name={args["name"]?.ToString()}, input={args["input"]?.ToString()}",
+                            _ => ""
+                        };
+                    }
+                    catch { return ""; }
+                }
             }
 
             /// <summary>
@@ -142,7 +328,7 @@ namespace RtCli.Modules.Function
                 {
                     JObject args = string.IsNullOrWhiteSpace(argsJson) ? new JObject() : (JObject.Parse(argsJson));
 
-                    // 危险工具二次确认: 未显式 confirm=true 时直接拒绝, 不进入实际执行
+                    // 危险工具人工确认: 未获操作者批准(令牌)时直接拒绝, 不进入实际执行
                     result = CheckDangerousToolConfirm(toolName, args)
                         ?? (toolName switch
                         {
@@ -235,12 +421,10 @@ namespace RtCli.Modules.Function
                     case "run_script":
                         AddParam("name", "string", "Scripts中已配置的脚本名称", true);
                         AddParam("input", "string", "传递给脚本的输入参数");
-                        AddParam("confirm", "boolean", "危险操作二次确认(必须为 true)");
                         break;
                     case "modify_file":
                         AddParam("path", "string", "MC服务端目录中的文件相对路径", true);
                         AddParam("content", "string", "文件的新完整内容", true);
-                        AddParam("confirm", "boolean", "危险操作二次确认(必须为 true)");
                         break;
                     case "toggle_plugin":
                         AddParam("plugin", "string", "插件文件名(如 Example.jar)", true);
@@ -248,7 +432,6 @@ namespace RtCli.Modules.Function
                         break;
                     case "run_command":
                         AddParam("command", "string", "要执行的命令(禁止/op等提权命令)", true);
-                        AddParam("confirm", "boolean", "危险操作二次确认(必须为 true)");
                         break;
                     case "restart_server":
                         AddParam("confirm", "boolean", "显式确认重启(true=已确认必须重启; 未提供时需存在崩溃证据)");
@@ -519,7 +702,12 @@ namespace RtCli.Modules.Function
                 }
 
                 // 按路径段判断: 世界存档 / 依赖库 / 任意层级的缓存目录(含隐藏的 .cache)
-                var segments = relPath.Replace('\\', '/')
+                // 必须基于解析后的真实相对路径判断, 否则 "plugins/../world/xxx" 之类写法可绕过检查
+                string resolvedRelative;
+                try { resolvedRelative = Path.GetRelativePath(ResolveRealPath(workPath), fullPath); }
+                catch { fullPath = ""; return "[错误] 无法解析目标路径"; }
+
+                var segments = resolvedRelative.Replace('\\', '/')
                     .Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries)
                     .Select(s => s.ToLowerInvariant())
                     .ToArray();
@@ -696,7 +884,8 @@ namespace RtCli.Modules.Function
                     string mcCmd = trimmedCmd.TrimStart('/');
                     try
                     {
-                        Analyzer.SendCommand(mcCmd);
+                        // 多实例下必须显式指定 AI 任务绑定的实例, 否则会打到"当前选中实例"
+                        Analyzer.SendCommand(mcCmd, Intelligence.GetAiTargetServerKey());
                         Log($"向服务器发送命令: {mcCmd}", 1);
                         return $"[成功] 已发送命令到服务器: {mcCmd}";
                     }
@@ -779,7 +968,10 @@ namespace RtCli.Modules.Function
             {
                 try
                 {
-                    if (!Analyzer.IsRunModeActive)
+                    // 仅支持Run/RR/RM模式的重启(必须针对 AI 任务绑定的实例, 而非当前选中实例)
+                    string targetKey = Intelligence.GetAiTargetServerKey();
+                    string targetMode = Analyzer.CurrentModeOf(targetKey);
+                    if (targetMode != "RUN" && targetMode != "RR" && targetMode != "RM")
                         return "[错误] MC服务端未运行(仅支持Run/RR/RM模式的重启)";
 
                     bool explicitConfirm = args["confirm"]?.ToObject<bool>() ?? false;
@@ -805,9 +997,9 @@ namespace RtCli.Modules.Function
 
                     Log($"AI 触发重启服务器(证据: {(crashEvidence ? "崩溃信号" : "无")}, 显式确认: {explicitConfirm})...", 2);
 
-                    Analyzer.StopServer();
+                    Analyzer.StopServer(false, true, false, targetKey);
                     await Task.Delay(2000);
-                    Analyzer.StartServer();
+                    Analyzer.StartServer(targetKey);
 
                     return "[成功] 已触发服务器重启";
                 }
@@ -826,12 +1018,13 @@ namespace RtCli.Modules.Function
                         DateTime.Now - ServerRuntimeSnapshot.LastCrashTime.Value <= window)
                         return true;
 
-                    lock (Analyzer._logBufferLock)
+                    lock (Analyzer.GetRuntime(Intelligence.GetAiTargetServerKey()).LogBufferLock)
                     {
-                        int start = Math.Max(0, Analyzer._logBuffer.Count - 200);
-                        for (int i = start; i < Analyzer._logBuffer.Count; i++)
+                        var logBuffer = Analyzer.GetRuntime(Intelligence.GetAiTargetServerKey()).LogBuffer;
+                        int start = Math.Max(0, logBuffer.Count - 200);
+                        for (int i = start; i < logBuffer.Count; i++)
                         {
-                            string line = Analyzer._logBuffer[i];
+                            string line = logBuffer[i];
                             // 只认窗口内的崩溃行, 避免缓冲区里旧崩溃日志反复触发"有崩溃证据"
                             if (!IsLineWithinWindow(line, window)) continue;
                             if (MCConsole.IsCrashLine(line)) return true;
@@ -1308,13 +1501,15 @@ namespace RtCli.Modules.Function
                     if (!Analyzer.IsRunModeActive && !Analyzer.IsAttached)
                         return "[服务器未运行，无法获取TPS]";
 
-                    // 尝试从最近日志中查找 TPS 信息
+                    // 尝试从最近日志中查找 TPS 信息(目标实例的日志缓冲)
+                    string targetKey = Intelligence.GetAiTargetServerKey();
+                    var rt = Analyzer.GetRuntime(targetKey);
                     List<string> recentLines = new List<string>();
-                    lock (Analyzer._logBufferLock)
+                    lock (rt.LogBufferLock)
                     {
-                        int start = Math.Max(0, Analyzer._logBuffer.Count - 100);
-                        for (int i = start; i < Analyzer._logBuffer.Count; i++)
-                            recentLines.Add(Analyzer._logBuffer[i]);
+                        int start = Math.Max(0, rt.LogBuffer.Count - 100);
+                        for (int i = start; i < rt.LogBuffer.Count; i++)
+                            recentLines.Add(rt.LogBuffer[i]);
                     }
 
                     // 查找 TPS 相关行: 解析规则统一维护于 MCConsole(Spark 多值优先, 旧式单值兜底)
@@ -1327,7 +1522,7 @@ namespace RtCli.Modules.Function
                     }
 
                     // 没找到则发送命令请求
-                    Analyzer.SendCommand("tps");
+                    Analyzer.SendCommand("tps", targetKey);
                     return "[已发送 /tps 命令到服务器，请稍后查看日志获取TPS数据]";
                 }
                 catch (Exception ex)

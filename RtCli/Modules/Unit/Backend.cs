@@ -28,6 +28,9 @@ namespace RtCli.Modules.Unit
         private static readonly object _cmdLock = new();
         private static bool _initialized = false;
 
+        /// <summary>面板下发命令的长度上限(命令会原样写入日志与事件板, 超长会放大内存与日志体积)</summary>
+        private const int MaxPanelCommandLength = 4096;
+
         // 面板可用命令列表（用于前端自动补全，同时作为命令描述映射来源）
         private static readonly (string Command, string Description)[] _knownCommands =
         {
@@ -143,6 +146,9 @@ namespace RtCli.Modules.Unit
         {
             if (string.IsNullOrWhiteSpace(command))
                 return (false, "命令不能为空");
+
+            if (command.Length > MaxPanelCommandLength)
+                return (false, $"命令过长(上限 {MaxPanelCommandLength} 字符)");
 
             // 面板指定实例时, 本次命令产生的日志/事件/命令路由都归属该实例
             using var instanceScope = Function.InstanceContext.Push(
@@ -334,7 +340,8 @@ namespace RtCli.Modules.Unit
                 if (!File.Exists(filePath))
                     return (false, "", $"配置文件不存在: {fileName}");
                 var content = File.ReadAllText(filePath);
-                return (true, content, "读取成功");
+                // 敏感值(认证密钥/RCON 密码/管理密钥/API Key 等)只下发掩码, 不外泄明文
+                return (true, ConfigSecretMask.Mask(content), "读取成功");
             }
             catch (Exception ex)
             {
@@ -355,6 +362,13 @@ namespace RtCli.Modules.Unit
                     return (false, "配置内容不能为空");
 
                 var filePath = Path.Combine(Config.DataPath, fileName);
+
+                // 面板回传的敏感值若仍是掩码(含 ****), 用磁盘上的现值回填, 避免掩码覆盖真实密钥
+                if (File.Exists(filePath))
+                {
+                    try { content = ConfigSecretMask.Restore(content, File.ReadAllText(filePath)); }
+                    catch (Exception ex) { Output.Log($"回填敏感配置值失败: {ex.Message}", 2, "Backend"); }
+                }
 
                 // 备份当前配置
                 if (File.Exists(filePath))
@@ -3458,16 +3472,19 @@ namespace RtCli.Modules.Unit
         /// 记录一条普通操作事件(归属于指定实例)。
         /// 供文件/备份/插件模组等面板与命令通道操作调用; 标题与详情由调用方按 i18n 组装。
         /// </summary>
-        public static void Record(string eventType, string instanceId, string title, string detail = "")
-            => Buffer(eventType, instanceId, title, detail);
+        public static void Record(string eventType, string instanceId, string title, string detail = "",
+            string? displayName = null)
+            => Buffer(eventType, instanceId, title, detail, displayName);
 
-        private static void Buffer(string eventType, string? instanceId, string title, string detail)
+        private static void Buffer(string eventType, string? instanceId, string title, string detail,
+            string? displayName = null)
         {
             instanceId = ResolveEventInstanceId(instanceId);
 
+            // 实例已被删除(如删除实例并清理文件)时 config.yml 中查不到名称, 由调用方显式传入
             string instanceName = instanceId == GlobalInstanceId
                 ? I18n.Get("board_event_global")
-                : ResolveInstanceName(instanceId);
+                : string.IsNullOrWhiteSpace(displayName) ? ResolveInstanceName(instanceId) : displayName;
 
             var entry = new BoardEventEntry
             {

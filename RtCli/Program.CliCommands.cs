@@ -76,6 +76,8 @@ namespace RtCli
             CommandRegistry.RegisterCliCommand(".ai run", Cli_ai_run_2);
             CommandRegistry.RegisterCliPrefixCommand(".ai clear", Cli_ai_clear);
             CommandRegistry.RegisterCliCommand(".ai clear", Cli_ai_clear_2);
+            CommandRegistry.RegisterCliPrefixCommand(".ai approve", Cli_ai_approve);
+            CommandRegistry.RegisterCliCommand(".ai approve", Cli_ai_approve_2);
             CommandRegistry.RegisterCliCommand(".fx", Cli_fx);
             CommandRegistry.RegisterCliCommand(".fx add", Cli_fx_add);
             CommandRegistry.RegisterCliPrefixCommand(".fx add", Cli_fx_add_2);
@@ -420,6 +422,7 @@ namespace RtCli
             aiRoot.AddNode(I18n.Get("prog_ai_run_desc"));
             aiRoot.AddNode(I18n.Get("prog_ai_clear_task_desc"));
             aiRoot.AddNode(I18n.Get("prog_ai_clear_desc"));
+            aiRoot.AddNode(I18n.Get("prog_ai_approve_desc"));
             AnsiConsole.Write(aiRoot);
             return CommandRegistry.CliOutcome.Handled;
         }
@@ -482,6 +485,22 @@ namespace RtCli
         private static CommandRegistry.CliOutcome Cli_ai_clear_2(string cmd)
         {
             Intelligence.AiAutoRunner.ClearAllContextCache();
+            return CommandRegistry.CliOutcome.Handled;
+        }
+
+        /// <summary>cmd.StartsWith('.ai approve ')</summary>
+        private static CommandRegistry.CliOutcome Cli_ai_approve(string cmd)
+        {
+            string token = cmd.Substring(".ai approve ".Length).Trim();
+            bool ok = Intelligence.AiTools.DangerousApproval.Approve(token, out string message);
+            Output.Log(I18n.Get(ok ? "prog_ai_approve_ok" : "prog_ai_approve_fail", message), ok ? 1 : 2, ThisProgramName);
+            return CommandRegistry.CliOutcome.Handled;
+        }
+
+        /// <summary>cmd == '.ai approve'</summary>
+        private static CommandRegistry.CliOutcome Cli_ai_approve_2(string cmd)
+        {
+            Output.Log(I18n.Get("prog_ai_approve_usage"), 1, ThisProgramName);
             return CommandRegistry.CliOutcome.Handled;
         }
 

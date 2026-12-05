@@ -20,7 +20,6 @@ namespace RtPanel.Controllers
 
         [HttpPost("login")]
         [AllowAnonymous]
-        [IgnoreAntiforgeryToken]
         public async Task<IActionResult> Login([FromBody] LoginRequest request)
         {
             var ip = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
@@ -111,18 +110,41 @@ namespace RtPanel.Controllers
         /// (避免一个会话登出把其他已登录会话全部踢下线)。
         /// </summary>
         [HttpPost("logout")]
-        [IgnoreAntiforgeryToken]
+        [Authorize]
         public async Task<IActionResult> Logout()
         {
             await HttpContext.SignOutAsync("RtPanelCookie");
             return Ok(new { success = true });
         }
 
-        /// <summary>登出并断开与服务器的 gRPC 连接</summary>
+        /// <summary>
+        /// 登出并断开与服务器的 gRPC 连接。
+        /// 已登录会话可直接断开; 未登录调用方(登录页"断开并登录"流程)必须提供当前连接的
+        /// 主机+端口+认证密钥, 证明其有权断开该连接, 防止未授权者恶意断开全局共享连接。
+        /// </summary>
         [HttpPost("disconnect")]
-        [IgnoreAntiforgeryToken]
-        public async Task<IActionResult> Disconnect()
+        public async Task<IActionResult> Disconnect([FromBody] DisconnectRequest? request)
         {
+            if (User.Identity?.IsAuthenticated != true)
+            {
+                bool matched =
+                    request != null &&
+                    _client.IsConnected &&
+                    !string.IsNullOrEmpty(request.AuthKey) &&
+                    string.Equals(_client.Host, request.Host, StringComparison.OrdinalIgnoreCase) &&
+                    _client.Port == request.Port &&
+                    string.Equals(_client.AuthKey ?? "", request.AuthKey, StringComparison.Ordinal);
+
+                if (!matched)
+                {
+                    return Unauthorized(new
+                    {
+                        success = false,
+                        message = "断开连接需要登录，或提供当前连接的主机、端口与认证密钥"
+                    });
+                }
+            }
+
             await _client.DisconnectAsync();
             await HttpContext.SignOutAsync("RtPanelCookie");
             return Ok(new { success = true });
@@ -176,6 +198,14 @@ namespace RtPanel.Controllers
         public bool Retrust { get; set; }
         /// <summary>为 true 表示用户已确认首次连接的服务器证书指纹(TOFU 首连确认)</summary>
         public bool TrustNew { get; set; }
+    }
+
+    /// <summary>断开连接请求(未登录调用方需提供当前连接的主机/端口/认证密钥以证明有权断开)</summary>
+    public class DisconnectRequest
+    {
+        public string Host { get; set; } = "";
+        public int Port { get; set; } = 0;
+        public string AuthKey { get; set; } = "";
     }
 
     /// <summary>

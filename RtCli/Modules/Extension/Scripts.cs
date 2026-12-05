@@ -67,7 +67,14 @@ namespace RtCli.Modules.Extension
         private const int PythonMaxOutputChars = 4000;
         private static ScriptsSettings _settings = new();
         private static readonly Dictionary<string, dynamic> _loadedCsScripts = new();
+        private static readonly object _loadedCsScriptsLock = new object();
         private static bool _isInitialized = false;
+
+        /// <summary>事件触发脚本的全局并发上限(超出则排队, 避免事件风暴拉起大量脚本进程)</summary>
+        private const int MaxConcurrentScriptRuns = 4;
+        private static readonly SemaphoreSlim _scriptRunLimit = new(MaxConcurrentScriptRuns, MaxConcurrentScriptRuns);
+        /// <summary>同一脚本的执行串行化(保持事件顺序, 避免同一脚本并发修改状态)</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> _perScriptRunLimit = new();
 
         private static void Log(string msg, int msgType, string name)
         {
@@ -229,7 +236,9 @@ if __name__ == ""__main__"":
                 return;
             }
 
-            Action<RtEvent> handler = e => ExecuteScript(scriptName, item, e);
+            // 事件处理器不得在发布线程同步执行: 单个脚本(尤其 Python 最长 120 秒)会阻塞事件发布方
+            // (例如退出流程、日志读取线程), 因此改为后台排队执行
+            Action<RtEvent> handler = e => QueueScriptExecution(scriptName, item, e);
 
             switch (item.TriggerEvent)
             {
@@ -446,6 +455,33 @@ if __name__ == ""__main__"":
         }
 
         /// <summary>
+        /// 把事件触发的脚本执行投递到后台线程(不阻塞事件发布线程)。
+        /// 同一脚本串行执行, 全局限制并发数。
+        /// </summary>
+        private static void QueueScriptExecution(string scriptName, ScriptItem item, RtEvent e)
+        {
+            _ = Task.Run(async () =>
+            {
+                var perScript = _perScriptRunLimit.GetOrAdd(scriptName, _ => new SemaphoreSlim(1, 1));
+                await perScript.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    await _scriptRunLimit.WaitAsync().ConfigureAwait(false);
+                    try { ExecuteScript(scriptName, item, e); }
+                    finally { _scriptRunLimit.Release(); }
+                }
+                catch (Exception ex)
+                {
+                    Log($"脚本 {scriptName} 后台执行失败: {ex.Message}", 3, ThisName);
+                }
+                finally
+                {
+                    perScript.Release();
+                }
+            });
+        }
+
+        /// <summary>
         /// 执行C#脚本（使用CS-Script）
         /// </summary>
         private static void ExecuteCsScript(string scriptName, string filePath, ScriptItem item, RtEvent? eventArgs, CancellationToken ct)
@@ -456,15 +492,19 @@ if __name__ == ""__main__"":
                 return;
             }
 
-            if (!_loadedCsScripts.TryGetValue(scriptName, out var script))
+            dynamic script;
+            lock (_loadedCsScriptsLock)
             {
-                script = CSScript.Evaluator
-                    .ReferenceAssembly(Assembly.GetExecutingAssembly())
-                    .ReferenceDomainAssemblies()
-                    .LoadFile(filePath);
+                if (!_loadedCsScripts.TryGetValue(scriptName, out script))
+                {
+                    script = CSScript.Evaluator
+                        .ReferenceAssembly(Assembly.GetExecutingAssembly())
+                        .ReferenceDomainAssemblies()
+                        .LoadFile(filePath);
 
-                _loadedCsScripts[scriptName] = script;
-                Log($"C#脚本已加载: {scriptName}", 1, ThisName);
+                    _loadedCsScripts[scriptName] = script;
+                    Log($"C#脚本已加载: {scriptName}", 1, ThisName);
+                }
             }
 
             try
@@ -480,29 +520,43 @@ if __name__ == ""__main__"":
 
                 var type = ((object)script).GetType();
                 var method = type.GetMethod("Execute", new[] { typeof(string), typeof(string) });
+                object?[]? invokeArgs;
                 if (method != null)
                 {
-                    method.Invoke(script, new object[] { inputArg, eventArg });
+                    invokeArgs = new object[] { inputArg, eventArg };
                 }
                 else
                 {
                     method = type.GetMethod("Execute", new[] { typeof(string) });
                     if (method != null)
                     {
-                        method.Invoke(script, new object[] { inputArg });
+                        invokeArgs = new object[] { inputArg };
                     }
                     else
                     {
                         method = type.GetMethod("Execute", Type.EmptyTypes);
                         if (method != null)
                         {
-                            method.Invoke(script, null);
+                            invokeArgs = null;
                         }
                         else
                         {
                             Log($"C#脚本 {scriptName} 未找到 Execute 方法", 3, ThisName);
+                            return;
                         }
                     }
+                }
+
+                // C# 脚本无法从外部中断: 放到独立线程执行并按令牌等待,
+                // 取消/超时后放弃等待, 不再阻塞调用方(调度器 worker / 事件线程)
+                var invokeTask = Task.Run(() => method.Invoke(script, invokeArgs));
+                try
+                {
+                    invokeTask.WaitAsync(ct).GetAwaiter().GetResult();
+                }
+                catch (OperationCanceledException)
+                {
+                    Log($"C#脚本 {scriptName} 已取消或超时, 放弃等待(脚本线程仍在后台运行)", 2, ThisName);
                 }
             }
             catch (Exception ex)
@@ -680,7 +734,7 @@ if __name__ == ""__main__"":
         /// </summary>
         public static void UnloadAll()
         {
-            _loadedCsScripts.Clear();
+            lock (_loadedCsScriptsLock) { _loadedCsScripts.Clear(); }
             EventBus.UnsubscribeAll(ThisName);
             Log("所有脚本已卸载", 1, ThisName);
         }
@@ -691,7 +745,6 @@ if __name__ == ""__main__"":
         public static void Reload()
         {
             UnloadAll();
-            _loadedCsScripts.Clear();
             LoadSettingsAndSubscribe();
         }
     }

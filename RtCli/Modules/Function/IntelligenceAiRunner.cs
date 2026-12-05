@@ -306,7 +306,8 @@ namespace RtCli.Modules.Function
             /// </summary>
             /// <param name="taskKey">任务类别</param>
             /// <param name="errorText">触发本次任务的错误文本(用于相似度判重, 可为空)</param>
-            public static async Task<bool> TriggerByEventAsync(string taskKey, string? errorText = null)
+            /// <param name="instanceId">事件所属实例(多实例下必须带上, 否则工具会操作到"当前选中实例")</param>
+            public static async Task<bool> TriggerByEventAsync(string taskKey, string? errorText = null, string? instanceId = null)
             {
                 var config = ContentManager.Ai.ServerAutoAi;
                 if (config?.Tasks == null || !config.Tasks.TryGetValue(taskKey, out var task))
@@ -327,30 +328,50 @@ namespace RtCli.Modules.Function
                     return false;
                 }
 
-                // 1. 最小触发间隔(冷却): 检查与占位原子完成, 并发事件只允许一个通过
+                // 0. 实例归属: 任务配置了 server_keys 时, 事件所属实例必须在其中, 否则不触发
+                //    (避免 B 实例的崩溃触发只适用于 A 实例的任务)
+                if (!string.IsNullOrEmpty(instanceId) && !IsAiTaskApplicableTo(task, instanceId))
+                {
+                    Log($"任务 [{taskKey}] 不适用于实例 {instanceId}，本次事件触发已跳过。", 1);
+                    return false;
+                }
+
+                // 1. 错误相似度判重: 相似度 >= 阈值视为同一错误, 不再触发AI。
+                //    必须先于冷却占位, 否则重复错误会白白占用冷却窗口、压制后续真正的故障。
+                if (!string.IsNullOrWhiteSpace(errorText) && IsDuplicateError(taskKey, task, errorText))
+                {
+                    Log($"任务 [{taskKey}] 检测到相似错误(相似度 >= {EffectiveSimilarityThreshold(task)}%)，已缓存并跳过本次AI触发。", 1);
+                    return false;
+                }
+
+                // 2. 最小触发间隔(冷却): 检查与占位原子完成, 并发事件只允许一个通过
                 if (!TryAcquireCooldown(taskKey, task))
                 {
                     Log($"任务 [{taskKey}] 距上次触发不足 {task.MinTriggerIntervalMinutes} 分钟，本次事件触发已跳过。", 1);
                     return false;
                 }
 
-                // 2. 错误相似度判重: 相似度 >= 阈值视为同一错误, 不再触发AI
+                // 3. 判重通过后才写入错误缓存
                 if (!string.IsNullOrWhiteSpace(errorText))
-                {
-                    if (IsDuplicateError(taskKey, task, errorText))
-                    {
-                        Log($"任务 [{taskKey}] 检测到相似错误(相似度 >= {EffectiveSimilarityThreshold(task)}%)，已缓存并跳过本次AI触发。", 1);
-                        return false;
-                    }
                     CacheError(taskKey, errorText);
-                }
 
                 // 记录崩溃时间: restart_server 工具据此判断"是否有崩溃证据"
                 if (string.Equals(taskKey, "crash_detect", StringComparison.OrdinalIgnoreCase))
                     ServerRuntimeSnapshot.LastCrashTime = DateTime.Now;
 
-                Log($"事件触发任务: {taskKey}", 1);
-                await ExecuteTaskAsync(taskKey, task, skipTrigger: true);
+                Log($"事件触发任务: {taskKey}" + (string.IsNullOrEmpty(instanceId) ? "" : $" (实例: {instanceId})"), 1);
+
+                // 绑定事件所属实例: 工具/日志/重启等后续操作据此路由到真正出事的那台
+                string? previousInstance = _eventInstance.Value;
+                _eventInstance.Value = instanceId;
+                try
+                {
+                    await ExecuteTaskAsync(taskKey, task, skipTrigger: true);
+                }
+                finally
+                {
+                    _eventInstance.Value = previousInstance;
+                }
                 return true;
             }
 
@@ -738,16 +759,10 @@ namespace RtCli.Modules.Function
                 if (!task.Enabled) return;
                 if (!IsAiTaskApplicable(task)) return;
 
-                // 自动触发冷却: 距上次触发不足最小间隔则跳过, 避免短时间重复触发
-                if (!TryAcquireCooldown(taskKey, task))
-                {
-                    Log($"任务 [{taskKey}] 距上次触发不足 {task.MinTriggerIntervalMinutes} 分钟，本次定时触发已跳过。", 1);
-                    return;
-                }
-
                 try
                 {
-                    await ExecuteTaskAsync(taskKey, task);
+                    // 冷却占位放在触发条件判定之后(见 ExecuteTaskAsync): 条件不满足的轮询不应消耗冷却窗口
+                    await ExecuteTaskAsync(taskKey, task, skipTrigger: false, acquireCooldown: true);
                 }
                 catch (Exception ex)
                 {
@@ -767,7 +782,8 @@ namespace RtCli.Modules.Function
             /// 执行单个AI任务
             /// </summary>
             /// <param name="skipTrigger">是否跳过触发条件检查(手动/事件触发时为true)</param>
-            private static async Task ExecuteTaskAsync(string taskKey, AiTask task, bool skipTrigger = false)
+            /// <param name="acquireCooldown">是否在触发条件通过后占用冷却窗口(定时触发为true)</param>
+            private static async Task ExecuteTaskAsync(string taskKey, AiTask task, bool skipTrigger = false, bool acquireCooldown = false)
             {
                 // 0. 并发保护: 同一任务同时只允许一份执行。
                 //    cron 与事件推送可能同时命中同一 taskKey, 若都去操作服务端(重启/改文件)会互相踩踏。
@@ -801,6 +817,14 @@ namespace RtCli.Modules.Function
                     if (!skipTrigger && !EvaluateTrigger(task.Trigger))
                     {
                         Log($"任务 [{taskKey}] 触发条件不满足: {task.Trigger}", 1);
+                        return;
+                    }
+
+                    // 1.5 自动触发冷却: 距上次触发不足最小间隔则跳过。
+                    //     必须放在触发条件判定之后, 否则条件不满足的轮询会白白占用冷却窗口、压制后续真正满足条件的触发。
+                    if (acquireCooldown && !TryAcquireCooldown(taskKey, task))
+                    {
+                        Log($"任务 [{taskKey}] 距上次触发不足 {task.MinTriggerIntervalMinutes} 分钟，本次定时触发已跳过。", 1);
                         return;
                     }
 
@@ -1824,7 +1848,15 @@ namespace RtCli.Modules.Function
                 // 创建支持函数调用的聊天客户端
                 var innerClient = new OpenAiCompatibleChatClient(
                     apiEndpoint, apiKey, model, config.MaxTokens, config.Temperature, config.RequestTimeoutSeconds);
-                using var functionClient = new FunctionInvokingChatClient(innerClient)
+
+                // 重试只包住"单次模型请求"(内层): 若包在 FunctionInvokingChatClient 外层,
+                // 非 2xx 重试会连带重放整轮工具调用(工具副作用重复执行 + 重复计费)。
+                IChatClient chatClient = config.RetryOnError && config.RetryCount > 0
+                    ? new RetryingChatClient(innerClient, config.RetryCount,
+                        attempt => Log($"任务 [{taskKey}] AI请求失败，正在重试 ({attempt}/{config.RetryCount})...", 2))
+                    : innerClient;
+
+                using var functionClient = new FunctionInvokingChatClient(chatClient)
                 {
                     MaximumIterationsPerRequest = maxRounds
                 };
@@ -1876,7 +1908,7 @@ namespace RtCli.Modules.Function
                 string? aiResponse;
                 try
                 {
-                    var response = await CallChatWithRetryAsync(functionClient, history, chatOptions, config, taskKey);
+                    var response = await functionClient.GetResponseAsync(history, chatOptions);
                     aiResponse = response.Text;
                 }
                 catch (HttpRequestException ex) when (aiFunctions.Count > 0 && IsToolUnsupportedError(ex))
@@ -1930,34 +1962,63 @@ namespace RtCli.Modules.Function
             }
 
             /// <summary>
-            /// 带重试的AI调用(复用Polly重试策略)
+            /// 只对"单次模型请求"做重试的 IChatClient 装饰器(网络异常/请求超时, 指数退避)。
+            /// 必须放在 FunctionInvokingChatClient 的内层: 否则重试会连带重放整轮工具调用
+            /// (工具副作用重复执行 + 重复计费)。
             /// </summary>
-            private static async Task<ChatResponse> CallChatWithRetryAsync(
-                FunctionInvokingChatClient client, List<ChatMessage> history, ChatOptions options,
-                AiServerAuto config, string taskKey)
+            private sealed class RetryingChatClient : IChatClient
             {
-                if (!config.RetryOnError || config.RetryCount <= 0)
-                    return await client.GetResponseAsync(history, options);
+                private static readonly TimeSpan BaseDelay = TimeSpan.FromSeconds(3);
 
-                var retryPipeline = new ResiliencePipelineBuilder<ChatResponse>()
-                    .AddRetry(new RetryStrategyOptions<ChatResponse>
+                private readonly IChatClient _inner;
+                private readonly int _maxRetries;
+                private readonly Action<int> _onRetry;
+
+                public RetryingChatClient(IChatClient inner, int maxRetries, Action<int> onRetry)
+                {
+                    _inner = inner;
+                    _maxRetries = maxRetries;
+                    _onRetry = onRetry;
+                }
+
+                public async Task<ChatResponse> GetResponseAsync(
+                    IEnumerable<ChatMessage> messages,
+                    ChatOptions? options = null,
+                    CancellationToken cancellationToken = default)
+                {
+                    int attempt = 0;
+                    while (true)
                     {
-                        MaxRetryAttempts = config.RetryCount,
-                        Delay = TimeSpan.FromSeconds(3),
-                        BackoffType = DelayBackoffType.Exponential,
-                        ShouldHandle = new PredicateBuilder<ChatResponse>()
-                            .Handle<HttpRequestException>()
-                            .Handle<TaskCanceledException>(),
-                        OnRetry = args =>
+                        try
                         {
-                            Log($"任务 [{taskKey}] AI请求失败，正在重试 ({args.AttemptNumber + 1}/{config.RetryCount})...", 2);
-                            return default;
+                            return await _inner.GetResponseAsync(messages, options, cancellationToken);
                         }
-                    })
-                    .Build();
+                        catch (Exception ex) when (IsTransient(ex)
+                                                   && !cancellationToken.IsCancellationRequested
+                                                   && attempt < _maxRetries)
+                        {
+                            attempt++;
+                            _onRetry(attempt);
+                            // 指数退避: 3s, 6s, 12s ...
+                            var delay = TimeSpan.FromTicks(BaseDelay.Ticks * (1L << (attempt - 1)));
+                            await Task.Delay(delay, cancellationToken);
+                        }
+                    }
+                }
 
-                return await retryPipeline.ExecuteAsync(async token =>
-                    await client.GetResponseAsync(history, options, token));
+                private static bool IsTransient(Exception ex)
+                    => ex is HttpRequestException || ex is TaskCanceledException;
+
+                public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+                    IEnumerable<ChatMessage> messages,
+                    ChatOptions? options = null,
+                    CancellationToken cancellationToken = default)
+                    => _inner.GetStreamingResponseAsync(messages, options, cancellationToken);
+
+                public object? GetService(Type serviceType, object? serviceKey = null)
+                    => _inner.GetService(serviceType, serviceKey);
+
+                public void Dispose() => _inner.Dispose();
             }
 
             /// <summary>

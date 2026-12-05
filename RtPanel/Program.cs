@@ -41,6 +41,8 @@ namespace RtPanel
                 options.HeaderName = "X-CSRF-TOKEN";
                 options.Cookie.Name = "RtPanel.CSRF";
                 options.Cookie.HttpOnly = true;
+                options.Cookie.SameSite = SameSiteMode.Lax;
+                options.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
             });
             builder.Services.AddSingleton<RtCliClientService>();
             builder.Services.AddSingleton<ConfigSchemaService>();
@@ -55,6 +57,8 @@ namespace RtPanel
                 options.IdleTimeout = TimeSpan.FromHours(8);
                 options.Cookie.HttpOnly = true;
                 options.Cookie.Name = "RtPanel.Session";
+                options.Cookie.SameSite = SameSiteMode.Lax;
+                options.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
             });
 
             // 简单的 cookie 认证方案
@@ -64,6 +68,10 @@ namespace RtPanel
                     options.LoginPath = "/Login";
                     options.AccessDeniedPath = "/Login";
                     options.ExpireTimeSpan = TimeSpan.FromHours(8);
+                    // 显式加固: 禁止脚本读取、限制跨站携带; HTTPS 部署时自动加 Secure
+                    options.Cookie.HttpOnly = true;
+                    options.Cookie.SameSite = SameSiteMode.Lax;
+                    options.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
                 });
 
             builder.Services.AddAuthorization();

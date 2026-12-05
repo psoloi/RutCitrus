@@ -29,8 +29,6 @@ namespace RtCli.Modules.Function
         private static readonly object _scanLock = new object();
         private static List<MinecraftServerInfo> _lastScanResults = new List<MinecraftServerInfo>();
         private const int MaxLogBufferSize = 5000;
-        // 兼容附加扫描(本机 PID/序号)的串行锁; 命令发送已改为每实例独立锁
-        private static readonly object _attachLock = new object();
 
         /// <summary>当前选中实例的运行时(CLI 默认操作对象)</summary>
         private static InstanceRuntime Rt => GetRuntime(Config.App.CurrentServer);
@@ -200,9 +198,18 @@ namespace RtCli.Modules.Function
 
         public static void StartServer(string? instanceId = null)
         {
+            var rt = GetRuntime(instanceId);
+            // 启动/停止串行化: "是否已运行"的检查与进程启动必须原子, 否则并发调用会拉起两个 Java 进程
+            lock (rt.LifecycleLock)
+            {
+                StartServerCore(rt);
+            }
+        }
+
+        private static void StartServerCore(InstanceRuntime rt)
+        {
             const string ThisProgramName = "Analyzer";
 
-            var rt = GetRuntime(instanceId);
             if (!rt.Running) RefreshEntry(rt);
             if (rt.Mode == "RCON")
             {
@@ -618,10 +625,15 @@ namespace RtCli.Modules.Function
 
             try
             {
-                if (rt.Stdin != null)
+                // 停止命令必须与命令/统计发送共用同一把锁, 否则会与并发命令交错, 或写入已被释放的 stdin
+                lock (rt.CommandLock)
                 {
-                    rt.Stdin.WriteLine("stop");
-                    rt.Stdin.Flush();
+                    var stdin = rt.Stdin;
+                    if (stdin != null)
+                    {
+                        stdin.WriteLine("stop");
+                        stdin.Flush();
+                    }
                 }
             }
             catch (Exception ex)
@@ -757,10 +769,15 @@ namespace RtCli.Modules.Function
                         continue;
                     }
                     rt.UserInitiatedStop = true;
-                    if (rt.Stdin != null)
+                    // 与命令发送共用同一把锁, 避免与并发命令交错或写入已释放的 stdin
+                    lock (rt.CommandLock)
                     {
-                        rt.Stdin.WriteLine("stop");
-                        rt.Stdin.Flush();
+                        var stdin = rt.Stdin;
+                        if (stdin != null)
+                        {
+                            stdin.WriteLine("stop");
+                            stdin.Flush();
+                        }
                     }
                 }
                 catch { }
@@ -897,6 +914,10 @@ namespace RtCli.Modules.Function
                 // 断开该实例的管理协议连接(RM模式)
                 rt.Management?.Stop();
                 rt.Management = null;
+
+                // 断开该实例的 RCON 连接: RR 模式每次停止/崩溃都会重新建立, 不释放会持续泄漏 TCP 连接
+                try { rt.Rcon?.Disconnect(); } catch { }
+                rt.Rcon = null;
 
                 // 标记日志流停止(流与数据保留, .fx get 仍可分析异常关闭前的日志)
                 if (!string.IsNullOrEmpty(rt.StreamKey))
@@ -1037,7 +1058,8 @@ namespace RtCli.Modules.Function
         {
             string ThisProgramName = "Analyzer";
             var rt = GetRuntime(instanceId);
-            lock (_attachLock)
+            // 按实例加锁: RCON 连接与认证可能阻塞数秒, 用全局锁会连带阻塞其他实例的附加/分离
+            lock (rt.LifecycleLock)
             {
                 DetachCore(rt);
 
@@ -3167,8 +3189,9 @@ namespace RtCli.Modules.Function
                         try
                         {
                             await Task.Delay(2000);
-                            // 事件触发: 传入错误签名(崩溃前错误行+崩溃行), 由 AiAutoRunner 做最小触发间隔与错误相似度判重
-                            await Intelligence.AiAutoRunner.TriggerByEventAsync("crash_detect", errorSignature);
+                            // 事件触发: 传入错误签名(崩溃前错误行+崩溃行)与事件所属实例,
+                            // 由 AiAutoRunner 做实例归属校验、最小触发间隔与错误相似度判重
+                            await Intelligence.AiAutoRunner.TriggerByEventAsync("crash_detect", errorSignature, rt.Id);
                         }
                         catch (Exception ex)
                         {

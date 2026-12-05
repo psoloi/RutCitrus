@@ -32,39 +32,71 @@ namespace RtCli.Modules.Function
         private const int PacketTypeLogin = 3;
         private const int PacketTypeCommand = 2;
 
+        /// <summary>连接超时(毫秒)</summary>
+        private const int ConnectTimeoutMs = 5000;
+        /// <summary>读超时(毫秒): 远端无响应时必须超时, 否则 Read 会永久阻塞并持有 _sendLock</summary>
+        private const int ReadTimeoutMs = 15000;
+        /// <summary>写超时(毫秒)</summary>
+        private const int WriteTimeoutMs = 10000;
+        /// <summary>认证/命令响应前允许跳过的无关包数量(如部分实现先发的空响应包)</summary>
+        private const int MaxSkippedPackets = 2;
+
         public bool Connect(string host, int port, string password)
         {
-            try
+            // 与 SendCommand 共用同一把锁, 避免连接建立/断开与命令收发交错
+            lock (_sendLock)
             {
-                _tcpClient = new TcpClient();
-                var result = _tcpClient.BeginConnect(host, port, null, null);
-                bool success = result.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(5));
-
-                if (!success)
+                try
                 {
-                    _tcpClient.Dispose();
-                    _tcpClient = null;
+                    DisconnectCore();
+
+                    _tcpClient = new TcpClient();
+                    var result = _tcpClient.BeginConnect(host, port, null, null);
+                    bool success = result.AsyncWaitHandle.WaitOne(TimeSpan.FromMilliseconds(ConnectTimeoutMs));
+
+                    if (!success)
+                    {
+                        DisconnectCore();
+                        return false;
+                    }
+
+                    _tcpClient.EndConnect(result);
+                    _stream = _tcpClient.GetStream();
+                    _stream.ReadTimeout = ReadTimeoutMs;
+                    _stream.WriteTimeout = WriteTimeoutMs;
+
+                    // 认证包使用独立的请求 ID, 便于区分"认证成功(同 ID)"与"认证失败(RequestId == -1)"
+                    _requestId++;
+                    int authRequestId = _requestId;
+                    SendPacket(PacketTypeLogin, password);
+
+                    RconPacket? response = null;
+                    for (int i = 0; i <= MaxSkippedPackets; i++)
+                    {
+                        var packet = ReadPacket();
+                        if (packet == null) break;
+                        // RCON 协议: 认证失败时服务端返回 RequestId == -1(包类型仍为响应类型)
+                        if (packet.RequestId == -1 || packet.RequestId == authRequestId)
+                        {
+                            response = packet;
+                            break;
+                        }
+                        // 其他无关包(如空响应), 继续读取
+                    }
+
+                    if (response == null || response.RequestId == -1)
+                    {
+                        DisconnectCore();
+                        return false;
+                    }
+
+                    return true;
+                }
+                catch
+                {
+                    DisconnectCore();
                     return false;
                 }
-
-                _tcpClient.EndConnect(result);
-                _stream = _tcpClient.GetStream();
-
-                SendPacket(PacketTypeLogin, password);
-                var response = ReadPacket();
-
-                if (response == null || response.Type == -1)
-                {
-                    Disconnect();
-                    return false;
-                }
-
-                return true;
-            }
-            catch
-            {
-                Disconnect();
-                return false;
             }
         }
 
@@ -76,14 +108,37 @@ namespace RtCli.Modules.Function
                     throw new InvalidOperationException("RCON 未连接");
 
                 _requestId++;
+                int requestId = _requestId;
                 SendPacket(PacketTypeCommand, command);
 
-                var response = ReadPacket();
-                return response?.Body ?? "";
+                for (int i = 0; i <= MaxSkippedPackets; i++)
+                {
+                    var response = ReadPacket();
+                    if (response == null)
+                    {
+                        // 读超时/连接断开: 立即拆除连接, 避免后续调用复用已失效的流
+                        DisconnectCore();
+                        throw new InvalidOperationException("RCON 读取响应失败(超时或连接已断开)");
+                    }
+
+                    if (response.RequestId == requestId)
+                        return response.Body ?? "";
+                }
+
+                return "";
             }
         }
 
         public void Disconnect()
+        {
+            lock (_sendLock)
+            {
+                DisconnectCore();
+            }
+        }
+
+        /// <summary>关闭底层连接(调用方需持有 _sendLock)</summary>
+        private void DisconnectCore()
         {
             try
             {
@@ -123,8 +178,13 @@ namespace RtCli.Modules.Function
             try
             {
                 var lengthBuffer = new byte[4];
-                int read = _stream.Read(lengthBuffer, 0, 4);
-                if (read < 4) return null;
+                int headerRead = 0;
+                while (headerRead < 4)
+                {
+                    int read = _stream.Read(lengthBuffer, headerRead, 4 - headerRead);
+                    if (read <= 0) return null;
+                    headerRead += read;
+                }
 
                 int length = BitConverter.ToInt32(lengthBuffer, 0);
                 if (length <= 0 || length > 65536) return null;

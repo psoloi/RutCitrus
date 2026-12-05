@@ -53,6 +53,9 @@ namespace RtCli.Modules.Extension
         {
             if (_isInitialized) return;
 
+            // 应用扩展安全策略(签名强制开关 + 发布者白名单), 必须在任何扩展加载之前完成
+            Validator.ApplySecurityPolicy();
+
             if (!Directory.Exists(absoluteExtensionsPath))
             {
                 Directory.CreateDirectory(absoluteExtensionsPath);

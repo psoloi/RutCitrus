@@ -49,6 +49,9 @@ namespace RtCli.Modules.Function
         /// <summary>同一实例的命令发送串行锁(不同实例互不阻塞)</summary>
         public readonly object CommandLock = new object();
 
+        /// <summary>同一实例的启动/停止生命周期锁: 保证"检查是否已运行"与"启动进程"之间不被并发插入</summary>
+        public readonly object LifecycleLock = new object();
+
         public readonly object LogBufferLock = new object();
         public readonly LogRingBuffer LogBuffer = new LogRingBuffer(5000);
 

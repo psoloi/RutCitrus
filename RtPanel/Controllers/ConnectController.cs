@@ -19,43 +19,34 @@ namespace RtPanel.Controllers
         [HttpGet("status")]
         public async Task<IActionResult> GetStatus()
         {
-            if (!_client.IsConnected)
+            // 未连接, 或探测过程中连接已断开, 都按未连接返回
+            if (_client.IsConnected)
             {
-                return Ok(new
-                {
-                    connected = false,
-                    serverName = (string?)null,
-                    version = (string?)null,
-                    isRunning = false,
-                    connectedClientCount = 0,
-                    extensionCount = 0
-                });
-            }
+                var status = await _client.GetStatusAsync();
+                var info = await _client.GetServerInfoAsync();
 
-            var status = await _client.GetStatusAsync();
-            var info = await _client.GetServerInfoAsync();
-
-            if (!_client.IsConnected)
-            {
-                return Ok(new
+                if (_client.IsConnected)
                 {
-                    connected = false,
-                    serverName = (string?)null,
-                    version = (string?)null,
-                    isRunning = false,
-                    connectedClientCount = 0,
-                    extensionCount = 0
-                });
+                    return Ok(new
+                    {
+                        connected = true,
+                        serverName = _client.ConnectedServerName ?? info?.ServerName,
+                        version = info?.Version,
+                        isRunning = status?.IsRunning ?? false,
+                        connectedClientCount = status?.ConnectedClientCount ?? 0,
+                        extensionCount = status?.ExtensionCount ?? 0
+                    });
+                }
             }
 
             return Ok(new
             {
-                connected = true,
-                serverName = _client.ConnectedServerName ?? info?.ServerName,
-                version = info?.Version,
-                isRunning = status?.IsRunning ?? false,
-                connectedClientCount = status?.ConnectedClientCount ?? 0,
-                extensionCount = status?.ExtensionCount ?? 0
+                connected = false,
+                serverName = (string?)null,
+                version = (string?)null,
+                isRunning = false,
+                connectedClientCount = 0,
+                extensionCount = 0
             });
         }
     }

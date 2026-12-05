@@ -204,7 +204,15 @@
                 const container = document.getElementById('toastContainer');
                 const toast = document.createElement('div');
                 toast.className = `custom-toast ${type}`;
-                toast.innerHTML = `<span>${message}</span><span class="close-btn" onclick="this.parentElement.remove()">&times;</span>`;
+                // 消息按纯文本插入: 服务端返回的错误/日志内容不得被当作 HTML 执行
+                const text = document.createElement('span');
+                text.textContent = message ?? '';
+                const closeBtn = document.createElement('span');
+                closeBtn.className = 'close-btn';
+                closeBtn.innerHTML = '&times;';
+                closeBtn.onclick = () => toast.remove();
+                toast.appendChild(text);
+                toast.appendChild(closeBtn);
                 container.appendChild(toast);
                 requestAnimationFrame(() => toast.classList.add('show'));
                 setTimeout(() => {
@@ -220,13 +228,15 @@
                     overlay.className = 'modal-overlay';
                     overlay.innerHTML = `
                         <div class="modal-box">
-                            <h5>${title}</h5>
-                            <p>${message}</p>
+                            <h5></h5>
+                            <p></p>
                             <div class="modal-actions">
                                 <button class="btn btn-secondary btn-sm" id="modalCancel">取消</button>
                                 <button class="btn btn-primary btn-sm" id="modalConfirm">确定</button>
                             </div>
                         </div>`;
+                    overlay.querySelector('h5').textContent = title ?? '';
+                    overlay.querySelector('p').textContent = message ?? '';
                     container.appendChild(overlay);
                     overlay.querySelector('#modalConfirm').onclick = () => { overlay.remove(); resolve(true); };
                     overlay.querySelector('#modalCancel').onclick = () => { overlay.remove(); resolve(false); };
@@ -241,15 +251,17 @@
                     overlay.className = 'modal-overlay';
                     overlay.innerHTML = `
                         <div class="modal-box">
-                            <h5>${title}</h5>
-                            <input type="text" id="modalInput" class="form-control form-control-sm" placeholder="${placeholder}" />
+                            <h5></h5>
+                            <input type="text" id="modalInput" class="form-control form-control-sm" />
                             <div class="modal-actions">
                                 <button class="btn btn-secondary btn-sm" id="modalCancel">取消</button>
                                 <button class="btn btn-primary btn-sm" id="modalConfirm">确定</button>
                             </div>
                         </div>`;
+                    overlay.querySelector('h5').textContent = title ?? '';
                     container.appendChild(overlay);
                     const input = overlay.querySelector('#modalInput');
+                    input.setAttribute('placeholder', placeholder ?? '');
                     input.value = defaultValue;
                     input.focus();
                     input.select();

@@ -1,5 +1,6 @@
 @page
 @model RtPanel.Pages.LoginModel
+@inject Microsoft.AspNetCore.Antiforgery.IAntiforgery Antiforgery
 @{
     ViewData["Title"] = "登录";
     Layout = null;
@@ -9,6 +10,7 @@
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="csrf-token" content="@Antiforgery.GetAndStoreTokens(Model.HttpContext).RequestToken" />
     <title>登录 - RtPanel</title>
     <link rel="icon" href="/favicon.ico" type="image/x-icon" />
     <link rel="stylesheet" href="~/lib/bootstrap/dist/css/bootstrap.min.css" />
@@ -267,12 +269,41 @@
         });
 
         // 断开当前活动连接后立即重试登录(用户在登录页显式确认)
+        // 未登录状态下断开全局连接需提供当前连接的主机/端口/认证密钥, 由服务端校验
         async function doDisconnectAndLogin() {
             const disconnectBtn = document.getElementById('disconnectBtn');
             const errorMsg = document.getElementById('errorMsg');
+            const host = document.getElementById('host').value.trim();
+            const port = parseInt(document.getElementById('port').value) || 7789;
+            const authKey = document.getElementById('authKey').value.trim();
             disconnectBtn.disabled = true;
             disconnectBtn.textContent = '正在断开...';
-            try { await fetch('/api/auth/disconnect', { method: 'POST' }); } catch {}
+            try {
+                const csrf = document.querySelector('meta[name="csrf-token"]');
+                const res = await fetch('/api/auth/disconnect', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-CSRF-TOKEN': csrf ? csrf.getAttribute('content') : ''
+                    },
+                    body: JSON.stringify({ host, port, authKey })
+                });
+                if (!res.ok) {
+                    let message = `断开连接被拒绝 (HTTP ${res.status})`;
+                    try { const data = await res.json(); if (data && data.message) message = data.message; } catch {}
+                    errorMsg.textContent = message;
+                    errorMsg.style.display = 'block';
+                    disconnectBtn.disabled = false;
+                    disconnectBtn.textContent = '已有活动连接 - 断开并登录';
+                    return;
+                }
+            } catch (e) {
+                errorMsg.textContent = '网络错误: ' + e.message;
+                errorMsg.style.display = 'block';
+                disconnectBtn.disabled = false;
+                disconnectBtn.textContent = '已有活动连接 - 断开并登录';
+                return;
+            }
             disconnectBtn.disabled = false;
             disconnectBtn.style.display = 'none';
             disconnectBtn.innerHTML = '&#9888; 已有活动连接 - 断开并登录';

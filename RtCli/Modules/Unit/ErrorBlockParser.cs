@@ -12,12 +12,25 @@ namespace RtCli.Modules.Unit
     /// </summary>
     internal static class ErrorBlockParser
     {
+        /// <summary>
+        /// Handler 正则匹配超时(200ms)。该正则可由面板在线修改, 灾难性回溯(ReDoS)会卡死
+        /// 服务端 stdout 读取线程, 因此必须限制单次匹配耗时。
+        /// </summary>
+        public static readonly TimeSpan HandlerRegexTimeout = TimeSpan.FromMilliseconds(200);
+
         /// <summary>编译 Handler 正则; 模式为空或无效时返回 null(调用方按配置错误处理)</summary>
         public static Regex? CreateHandlerRegex(string? pattern)
         {
             if (string.IsNullOrWhiteSpace(pattern)) return null;
-            try { return new Regex(pattern, RegexOptions.Compiled | RegexOptions.IgnoreCase); }
+            try { return new Regex(pattern, RegexOptions.Compiled | RegexOptions.IgnoreCase, HandlerRegexTimeout); }
             catch { return null; }
+        }
+
+        /// <summary>带超时保护的匹配: 超时视为不命中, 避免单行日志拖垮日志读取线程</summary>
+        public static bool SafeIsMatch(Regex regex, string line)
+        {
+            try { return regex.IsMatch(line); }
+            catch (RegexMatchTimeoutException) { return false; }
         }
 
         /// <summary>是否为错误块的延续行(堆栈/异常链/空白)。handlerRegex 用于兜底命中(理论上到不了)</summary>
@@ -29,7 +42,7 @@ namespace RtCli.Modules.Unit
                 || trimmed.StartsWith("...", StringComparison.Ordinal)
                 || string.IsNullOrWhiteSpace(line)
                 || line.Contains("Suppressed")
-                || handlerRegex.IsMatch(line);
+                || SafeIsMatch(handlerRegex, line);
         }
 
         /// <summary>
@@ -45,7 +58,7 @@ namespace RtCli.Modules.Unit
             foreach (var raw in lines)
             {
                 string line = raw ?? "";
-                if (handlerRegex.IsMatch(line))
+                if (SafeIsMatch(handlerRegex, line))
                 {
                     // 新错误行: 先收尾上一块
                     if (inError && buffer.Length > 0)

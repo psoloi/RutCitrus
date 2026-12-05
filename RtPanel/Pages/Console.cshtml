@@ -467,7 +467,7 @@
     }
 
     function escapeHtmlSimple(s) {
-        return (s ?? '').toString().replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+        return (s ?? '').toString().replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
     }
 
     // 带确认的操作按钮(用于停止/启动等不可逆操作)

@@ -57,6 +57,7 @@ namespace RtCli
             ".ai reload",
             ".ai run",
             ".ai clear",
+            ".ai approve",
             ".auto",
             ".auto on",
             ".auto off",

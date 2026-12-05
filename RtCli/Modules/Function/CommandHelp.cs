@@ -54,6 +54,7 @@ namespace RtCli.Modules.Function
                 new("[white].ai reload[/]", "重载AI配置并重启任务"),
                 new("[white].ai run <任务名>[/]", "手动触发指定任务"),
                 new("[white].ai clear[/]", "清除所有任务上下文缓存"),
+                new("[white].ai approve <令牌>[/]", "人工批准AI危险操作(令牌由AI拒绝提示给出)"),
                 new("[white].fx[/]", "错误分析/客户端诊断 (输入 .fx 查看子命令)"),
                 new("[white].fx get[/]", "获取MC服务端错误日志"),
                 new("[white].fx list[/]", "列出所有错误分析结果"),

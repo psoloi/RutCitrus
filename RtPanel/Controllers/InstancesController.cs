@@ -1167,8 +1167,16 @@ namespace RtPanel.Controllers
             if (string.IsNullOrEmpty(payload.Id))
                 return Ok(new { success = false, message = "缺少实例ID" });
 
+            if (!_client.IsConnected)
+                return Ok(new { success = false, message = "未连接到服务器" });
+
+            // 读取失败时绝不能以 "{}" 重建再保存, 否则 panel_data.json 中的其他字段会被整体清空
             var panelResp = await _client.GetPanelDataAsync();
-            var jsonStr = panelResp?.JsonData ?? "{}";
+            if (panelResp == null)
+                return Ok(new { success = false, message = "读取面板数据失败, 已取消保存以避免覆盖现有数据" });
+
+            payload.Commands ??= new List<CustomCommandItem>();
+            var jsonStr = string.IsNullOrWhiteSpace(panelResp.JsonData) ? "{}" : panelResp.JsonData;
             var data = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(jsonStr) ?? new Dictionary<string, JsonElement>();
 
             // 构建 customCommands(保留其他实例的命令)

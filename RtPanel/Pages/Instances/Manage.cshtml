@@ -472,7 +472,12 @@
     let allPlayerEvents = [];
 
     function escapeHtml(s) {
-        return (s ?? '').toString().replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+        return (s ?? '').toString().replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+    }
+    // 内联事件属性中的动态参数: 先编码为 JS 字符串字面量, 再做 HTML 属性转义。
+    // 仅靠 escapeHtml 不够: 属性值先被 HTML 解析还原实体, 再交给 JS 解析, 数据里的引号仍可能闭合字符串后注入脚本。
+    function jsArg(s) {
+        return escapeHtml(JSON.stringify((s ?? '').toString()));
     }
     function showStatus(msg, type) {
         if (window.RtPanel && RtPanel.showToast) { RtPanel.showToast(msg, type); return; }
@@ -774,8 +779,8 @@
                 <small class="text-muted">${escapeHtml(b.createdAt)} · ${formatBytes(b.sizeBytes)}</small>
             </div>
             <div class="btn-group btn-group-sm">
-                <button class="btn btn-outline-warning" onclick="restoreBackup('${escapeHtml(b.fileName)}')">恢复</button>
-                <button class="btn btn-outline-danger" onclick="deleteBackup('${escapeHtml(b.fileName)}')">删除</button>
+                <button class="btn btn-outline-warning" onclick="restoreBackup(${jsArg(b.fileName)})">恢复</button>
+                <button class="btn btn-outline-danger" onclick="deleteBackup(${jsArg(b.fileName)})">删除</button>
             </div>
         </div>`).join('');
     }
@@ -976,7 +981,7 @@
             <div class="text-success mb-2">日志已分享到 mclo.gs:</div>
             <div class="d-flex align-items-center gap-2">
                 <a href="${escapeHtml(resp.url)}" target="_blank" class="text-info">${escapeHtml(resp.url)}</a>
-                <button class="btn btn-sm btn-outline-secondary py-0 px-2" onclick="navigator.clipboard.writeText('${escapeHtml(resp.url)}').then(()=>showStatus('已复制链接','success'))">复制</button>
+                <button class="btn btn-sm btn-outline-secondary py-0 px-2" onclick="navigator.clipboard.writeText(${jsArg(resp.url)}).then(()=>showStatus('已复制链接','success'))">复制</button>
             </div>
         </div>`;
     }
@@ -1260,7 +1265,7 @@
 
             // 插件才有"更新"(走 Modrinth), 位置在 禁用/启用 的左侧
             const updateBtn = type === 'plugin'
-                ? '<button class="btn btn-sm jar-item-btn btn-outline-info" onclick="updatePlugin(\'' + escapeHtml(f.fileName) + '\', this)" title="从 Modrinth 检查并更新">更新</button>'
+                ? '<button class="btn btn-sm jar-item-btn btn-outline-info" onclick="updatePlugin(' + jsArg(f.fileName) + ', this)" title="从 Modrinth 检查并更新">更新</button>'
                 : '';
 
             // 右侧: 文件大小紧靠按钮; 启用/禁用按状态取色, 删除固定危险色; 按钮等宽以便各行对齐
@@ -1268,10 +1273,10 @@
                 <span class="jar-item-size" title="文件大小">${formatBytes(f.sizeBytes)}</span>
                 ${updateBtn}
                 <button class="btn btn-sm jar-item-btn ${f.isDisabled ? 'btn-outline-success' : 'btn-outline-warning'}"
-                        onclick="toggleJar('${type}','${escapeHtml(f.fileName)}')"
+                        onclick="toggleJar(${jsArg(type)},${jsArg(f.fileName)})"
                         title="${f.isDisabled ? '启用' : '禁用'}">${f.isDisabled ? '启用' : '禁用'}</button>
                 <button class="btn btn-sm jar-item-btn btn-outline-danger"
-                        onclick="deleteJar('${type}','${escapeHtml(f.fileName)}')" title="删除">删除</button>
+                        onclick="deleteJar(${jsArg(type)},${jsArg(f.fileName)})" title="删除">删除</button>
             </div>`;
 
             const fileName = escapeHtml(f.fileName);
@@ -1456,25 +1461,25 @@
                 // 按钮几何必须逐行一致: 不可用的按钮用隐形占位符, 避免不同行错位
                 const dl = isDir
                     ? '<button class="btn btn-outline-info fm-btn-off" tabindex="-1" disabled title="">⬇</button>'
-                    : `<button class="btn btn-outline-info" onclick="FileMgr.download('${this.esc(rel2)}')" title="下载">⬇</button>`;
+                    : `<button class="btn btn-outline-info" onclick="FileMgr.download(${jsArg(rel2)})" title="下载">⬇</button>`;
                 const cfgFile = !isDir && this.isConfigPageFile(rel2);
                 const editBtn = cfgFile
-                    ? `<button class="btn btn-outline-success" onclick="FileMgr.jumpToConfig('${this.esc(rel2)}')" title="在配置页中编辑(界面/文本双模式)">⚙</button>`
+                    ? `<button class="btn btn-outline-success" onclick="FileMgr.jumpToConfig(${jsArg(rel2)})" title="在配置页中编辑(界面/文本双模式)">⚙</button>`
                     : ((!isDir && this.isEditable(e.name))
-                        ? `<button class="btn btn-outline-primary" onclick="FileMgr.editFile('${this.esc(rel2)}')" title="编辑">📝</button>`
+                        ? `<button class="btn btn-outline-primary" onclick="FileMgr.editFile(${jsArg(rel2)})" title="编辑">📝</button>`
                         : '<button class="btn btn-outline-primary fm-btn-off" tabindex="-1" disabled title="">📝</button>');
                 return `<div class="fm-row${isDir ? ' fm-row-dir' : ''}" draggable="true"
                          data-path="${this.esc(rel2)}" data-dir="${isDir}"
-                         ondragstart="FileMgr.onDragStart(event,'${this.esc(rel2)}',${isDir})"
+                         ondragstart="FileMgr.onDragStart(event,${jsArg(rel2)},${isDir})"
                          ondragover="FileMgr.onDragOver(event)" ondragleave="FileMgr.onDragLeave(event)"
-                         ondrop="FileMgr.onRowDrop(event,'${this.esc(rel2)}')">
+                         ondrop="FileMgr.onRowDrop(event,${jsArg(rel2)})">
                         <span class="fm-ico">${isDir ? '📁' : '📄'}</span>
-                        <span class="fm-name" onclick="FileMgr.open('${this.esc(rel2)}',${isDir})">${escapeHtml(e.name)}</span>
+                        <span class="fm-name" onclick="FileMgr.open(${jsArg(rel2)},${isDir})">${escapeHtml(e.name)}</span>
                         <span class="fm-size">${isDir ? '' : formatBytes(e.sizeBytes)}</span>
                         <span class="fm-time">${escapeHtml(e.modifiedAt || '')}</span>
                         <span class="fm-acts">${editBtn}${dl}
-                            <button class="btn btn-outline-warning" onclick="FileMgr.rename('${this.esc(rel2)}')" title="重命名">✎</button>
-                            <button class="btn btn-outline-danger" onclick="FileMgr.remove('${this.esc(rel2)}',${isDir})" title="删除">✕</button>
+                            <button class="btn btn-outline-warning" onclick="FileMgr.rename(${jsArg(rel2)})" title="重命名">✎</button>
+                            <button class="btn btn-outline-danger" onclick="FileMgr.remove(${jsArg(rel2)},${isDir})" title="删除">✕</button>
                         </span>
                     </div>`;
             }).join('');
@@ -1491,7 +1496,7 @@
             let acc = '';
             for (const p of parts) {
                 acc = acc ? `${acc}/${p}` : p;
-                html += `<span class="fm-crumb-sep">›</span><span class="fm-crumb" onclick="FileMgr.loadDir('${this.esc(acc)}')">${escapeHtml(p)}</span>`;
+                html += `<span class="fm-crumb-sep">›</span><span class="fm-crumb" onclick="FileMgr.loadDir(${jsArg(acc)})">${escapeHtml(p)}</span>`;
             }
             bc.innerHTML = html;
         },
@@ -1553,7 +1558,7 @@
                     if (q && !f.name.toLowerCase().includes(q)) continue;
                     const cfg = this.isConfigPageFile(f.rel);
                     fileRows += `<div class="fm-tree-row fm-tree-file${cfg ? ' fm-tree-cfg' : ''}" style="padding-left:${6 + (depth + 1) * 14}px"
-                                  onclick="FileMgr.${cfg ? 'jumpToConfig' : 'editFile'}('${this.esc(f.rel)}')" title="${cfg ? '点击跳转到配置页编辑' : '点击编辑'}">
+                                  onclick="FileMgr.${cfg ? 'jumpToConfig' : 'editFile'}(${jsArg(f.rel)})" title="${cfg ? '点击跳转到配置页编辑' : '点击编辑'}">
                                   <span class="fm-arrow fm-arrow-sp"></span>
                                   <span class="fm-ico">${cfg ? '⚙' : '📄'}</span>
                                   <span class="fm-name">${escapeHtml(f.name)}${cfg ? '<span class="fm-cfg-tag">配置</span>' : ''}</span>
@@ -1566,10 +1571,10 @@
                 const rowHtml = `<div class="fm-tree-row fm-tree-dir${rel === this._cwd ? ' fm-tree-active' : ''}" data-path="${this.esc(rel)}"
                                   style="padding-left:${6 + depth * 14}px"
                                   ondragover="FileMgr.onDragOver(event)" ondragleave="FileMgr.onDragLeave(event)"
-                                  ondrop="FileMgr.onTreeDrop(event,'${this.esc(rel)}')">
-                                  <span class="fm-arrow" onclick="event.stopPropagation(); FileMgr.toggleTreeNode('${this.esc(rel)}')">${expanded ? '▼' : '▶'}</span>
+                                  ondrop="FileMgr.onTreeDrop(event,${jsArg(rel)})">
+                                  <span class="fm-arrow" onclick="event.stopPropagation(); FileMgr.toggleTreeNode(${jsArg(rel)})">${expanded ? '▼' : '▶'}</span>
                                   <span class="fm-ico">📁</span>
-                                  <span class="fm-name" onclick="FileMgr.loadDir('${this.esc(rel)}')">${escapeHtml(node.name || '工作目录')}</span>
+                                  <span class="fm-name" onclick="FileMgr.loadDir(${jsArg(rel)})">${escapeHtml(node.name || '工作目录')}</span>
                               </div>`;
                 if (!expanded) return rowHtml;
                 return rowHtml + dirRows + fileRows;

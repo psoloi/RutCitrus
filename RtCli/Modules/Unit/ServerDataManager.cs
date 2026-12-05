@@ -309,6 +309,7 @@ namespace RtCli.Modules
                 // 从 config.yml 移除
                 var entry = Unit.Config.App.ServerList[id];
                 var workPath = entry.WorkPath;
+                var serverName = entry.ServerName;
                 Unit.Config.App.ServerList.Remove(id);
 
                 // 从 hide_console_servers 移除
@@ -335,6 +336,10 @@ namespace RtCli.Modules
                     {
                         Directory.Delete(workPath, true);
                         Output.Log(Unit.I18n.Get("hub_instance_files_deleted", workPath), 1, "Hub");
+                        Unit.BoardEventRecorder.Record("file_delete", id,
+                            Unit.I18n.Get("board_event_instance_files_deleted"),
+                            Unit.I18n.Get("board_event_instance_files_deleted_detail", workPath),
+                            serverName);
                     }
                     catch (Exception ex)
                     {
@@ -546,12 +551,61 @@ namespace RtCli.Modules
 
         // ===== 备份管理 =====
 
+        /// <summary>
+        /// 校验名称是否为安全的单层文件名(不含路径分隔符、".."、盘符/根路径、非法字符),
+        /// 用于拦截通过构造 instanceId/fileName 越出备份目录的路径穿越。
+        /// </summary>
+        private static bool IsSafeFileName(string? name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return false;
+            if (name.Contains("..", StringComparison.Ordinal)) return false;
+            if (name.IndexOfAny(new[] { '/', '\\', ':' }) >= 0) return false;
+            if (Path.IsPathRooted(name)) return false;
+            if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return false;
+            return string.Equals(Path.GetFileName(name), name, StringComparison.Ordinal);
+        }
+
         /// <summary>获取实例备份目录</summary>
         public static string GetBackupDir(string instanceId)
         {
+            if (!IsSafeFileName(instanceId))
+                throw new ArgumentException($"实例标识非法: {instanceId}", nameof(instanceId));
+
             var dir = Path.Combine(Unit.Config.DataPath, "instance_backup", instanceId);
             if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
             return dir;
+        }
+
+        /// <summary>
+        /// 解析并校验备份文件路径: 文件名必须是单层 .zip 文件, 且最终路径必须位于该实例备份目录内。
+        /// </summary>
+        private static bool TryResolveBackupFile(string instanceId, string fileName, out string fullPath, out string error)
+        {
+            fullPath = "";
+            error = "";
+
+            if (!IsSafeFileName(instanceId)) { error = $"实例标识非法: {instanceId}"; return false; }
+            if (!IsSafeFileName(fileName)) { error = $"备份文件名非法: {fileName}"; return false; }
+            if (!fileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            {
+                error = $"备份文件名必须以 .zip 结尾: {fileName}";
+                return false;
+            }
+
+            string dir;
+            try { dir = Path.GetFullPath(GetBackupDir(instanceId)); }
+            catch (Exception ex) { error = $"备份目录解析失败: {ex.Message}"; return false; }
+
+            string candidate = Path.GetFullPath(Path.Combine(dir, fileName));
+            string dirWithSeparator = dir.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            if (!candidate.StartsWith(dirWithSeparator, StringComparison.OrdinalIgnoreCase))
+            {
+                error = $"备份文件路径越出备份目录: {fileName}";
+                return false;
+            }
+
+            fullPath = candidate;
+            return true;
         }
 
         /// <summary>列出实例的所有备份</summary>
@@ -609,7 +663,10 @@ namespace RtCli.Modules
                 if (!Unit.Config.App.ServerList.TryGetValue(instanceId, out var entry))
                     return (false, $"实例 '{instanceId}' 不存在");
 
-                var backupFile = Path.Combine(GetBackupDir(instanceId), fileName);
+                // 路径安全: 文件名必须是单层 .zip 且位于该实例备份目录内(拦截路径穿越)
+                if (!TryResolveBackupFile(instanceId, fileName, out string backupFile, out string resolveError))
+                    return (false, resolveError);
+
                 if (!File.Exists(backupFile))
                     return (false, $"备份文件不存在: {fileName}");
 
@@ -649,7 +706,10 @@ namespace RtCli.Modules
         {
             try
             {
-                var backupFile = Path.Combine(GetBackupDir(instanceId), fileName);
+                // 路径安全: 文件名必须是单层 .zip 且位于该实例备份目录内(拦截路径穿越)
+                if (!TryResolveBackupFile(instanceId, fileName, out string backupFile, out string resolveError))
+                    return (false, resolveError);
+
                 if (!File.Exists(backupFile))
                     return (false, $"备份文件不存在: {fileName}");
 

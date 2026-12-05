@@ -211,7 +211,14 @@
 
     // === 工具函数 ===
     function escapeHtml(s) {
-        return (s ?? '').toString().replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+        return (s ?? '').toString().replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+    }
+
+    // 内联事件属性中的动态参数: 先编码为 JS 字符串字面量(JSON.stringify 会转义引号/反斜杠/换行),
+    // 再做 HTML 属性转义。仅靠 escapeHtml 不够: 属性值先被 HTML 解析还原实体, 再交给 JS 解析,
+    // 数据里的引号仍可能闭合字符串后注入脚本。
+    function jsArg(s) {
+        return escapeHtml(JSON.stringify((s ?? '').toString()));
     }
 
     function showStatus(msg, type) {
@@ -278,21 +285,21 @@
                         <span class="badge bg-info">${members.length}</span>
                         <strong>${escapeHtml(g.name)}</strong>
                         <small class="text-muted">群组 ID: ${escapeHtml(g.id)}</small>
-                        <button class="btn btn-sm btn-outline-info py-0 px-1" title="用向导为此群组构建代理服务器" onclick="openGroupWizard('${g.id}')">建立群组服务器</button>
+                        <button class="btn btn-sm btn-outline-info py-0 px-1" title="用向导为此群组构建代理服务器" onclick="openGroupWizard(${jsArg(g.id)})">建立群组服务器</button>
                     </div>
                     <div class="d-flex gap-1 flex-wrap">
-                        <button class="btn btn-sm btn-outline-success" onclick="groupAction('${g.id}','start')" title="启动全部">▶ 全部启动</button>
-                        <button class="btn btn-sm btn-outline-danger" onclick="groupAction('${g.id}','stop')" title="停止全部">■ 全部停止</button>
-                        <button class="btn btn-sm btn-outline-warning" onclick="groupAction('${g.id}','restart')" title="重启全部">⟳ 全部重启</button>
-                        <button class="btn btn-sm btn-outline-info" onclick="showAddMemberModal('${g.id}')" title="添加成员">+ 添加</button>
-                        <button class="btn btn-sm btn-outline-secondary" onclick="showManageGroupModal('${g.id}')" title="管理群组">管理</button>
-                        <button class="btn btn-sm btn-outline-danger" onclick="disbandGroup('${g.id}')" title="解散群组">解散</button>
+                        <button class="btn btn-sm btn-outline-success" onclick="groupAction(${jsArg(g.id)},'start')" title="启动全部">▶ 全部启动</button>
+                        <button class="btn btn-sm btn-outline-danger" onclick="groupAction(${jsArg(g.id)},'stop')" title="停止全部">■ 全部停止</button>
+                        <button class="btn btn-sm btn-outline-warning" onclick="groupAction(${jsArg(g.id)},'restart')" title="重启全部">⟳ 全部重启</button>
+                        <button class="btn btn-sm btn-outline-info" onclick="showAddMemberModal(${jsArg(g.id)})" title="添加成员">+ 添加</button>
+                        <button class="btn btn-sm btn-outline-secondary" onclick="showManageGroupModal(${jsArg(g.id)})" title="管理群组">管理</button>
+                        <button class="btn btn-sm btn-outline-danger" onclick="disbandGroup(${jsArg(g.id)})" title="解散群组">解散</button>
                     </div>
                 </div>
-                <div class="card-body" id="group_${g.id}_body"></div>
+                <div class="card-body" id="group_${escapeHtml(g.id)}_body"></div>
             `;
             groupsContainer.appendChild(card);
-            const body = card.querySelector(`#group_${g.id}_body`);
+            const body = card.querySelector('#' + CSS.escape(`group_${g.id}_body`));
             members.forEach(inst => body.appendChild(renderInstanceRow(inst, g.id)));
             if (members.length === 0) {
                 body.innerHTML = '<div class="text-muted small py-2">群组为空,点击「+ 添加」加入实例</div>';
@@ -338,12 +345,12 @@
                 <small class="text-muted d-block">${escapeHtml(inst.workPath || '未配置工作目录')} · ${escapeHtml(inst.analyzerMode)}</small>
             </div>
             <div class="d-flex gap-1">
-                <button class="btn btn-sm ${isCurrent ? 'btn-outline-secondary' : 'btn-outline-primary'} instance-icon-btn" onclick="switchToInstance('${escapeHtml(inst.id)}')" title="切换至该实例(.server change)" ${isCurrent?'disabled':''}>⇄</button>
-                <button class="btn btn-sm btn-outline-success instance-icon-btn" onclick="singleAction('${escapeHtml(inst.id)}','start')" title="启动" ${inst.isRunning?'disabled':''}>▶</button>
-                <button class="btn btn-sm btn-outline-danger instance-icon-btn" onclick="singleAction('${escapeHtml(inst.id)}','stop')" title="停止" ${!inst.isRunning?'disabled':''}>‖</button>
-                <button class="btn btn-sm btn-outline-warning instance-icon-btn" onclick="singleAction('${escapeHtml(inst.id)}','restart')" title="重启">⟳</button>
+                <button class="btn btn-sm ${isCurrent ? 'btn-outline-secondary' : 'btn-outline-primary'} instance-icon-btn" onclick="switchToInstance(${jsArg(inst.id)})" title="切换至该实例(.server change)" ${isCurrent?'disabled':''}>⇄</button>
+                <button class="btn btn-sm btn-outline-success instance-icon-btn" onclick="singleAction(${jsArg(inst.id)},'start')" title="启动" ${inst.isRunning?'disabled':''}>▶</button>
+                <button class="btn btn-sm btn-outline-danger instance-icon-btn" onclick="singleAction(${jsArg(inst.id)},'stop')" title="停止" ${!inst.isRunning?'disabled':''}>‖</button>
+                <button class="btn btn-sm btn-outline-warning instance-icon-btn" onclick="singleAction(${jsArg(inst.id)},'restart')" title="重启">⟳</button>
                 <a class="btn btn-sm btn-outline-info instance-icon-btn" href="/Instances/Manage/${encodeURIComponent(inst.id)}" title="管理">⚙</a>
-                <button class="btn btn-sm btn-outline-secondary instance-icon-btn" onclick="showCloneModal('${escapeHtml(inst.id)}')" title="克隆实例(复制配置与文件)">⧉</button>
+                <button class="btn btn-sm btn-outline-secondary instance-icon-btn" onclick="showCloneModal(${jsArg(inst.id)})" title="克隆实例(复制配置与文件)">⧉</button>
             </div>
         `;
         return row;
@@ -520,7 +527,7 @@
         if (iw.loading) return '<div class="text-muted p-4 text-center"><span class="spinner-border spinner-border-sm me-2"></span>正在获取版本列表...</div>';
         if (iw.versions.length === 0) return '<div class="text-muted p-4 text-center">暂无版本数据</div>';
         const mk = (v, label) => `
-            <button type="button" class="wizard-version-btn ${iw.version === v ? 'selected' : ''}" onclick="iwSetVersion('${escapeHtml(v)}')">
+            <button type="button" class="wizard-version-btn ${iw.version === v ? 'selected' : ''}" onclick="iwSetVersion(${jsArg(v)})">
                 ${escapeHtml(label || v)} ${iw.version === v ? '✓' : ''}
             </button>`;
         let html = `<p class="small text-muted mb-2">选择 ${escapeHtml(iw.type.name)} 版本:</p>`;
@@ -787,7 +794,7 @@
             <p class="small text-muted mb-2">选择代理服务端类型:</p>
             <div class="wizard-type-grid mb-3">
                 ${proxies.map(p => `
-                    <div class="wizard-type-card ${gw.proxyType === p.key ? 'selected' : ''}" onclick="gwSetProxy('${p.key}')">
+                    <div class="wizard-type-card ${gw.proxyType === p.key ? 'selected' : ''}" onclick="gwSetProxy(${jsArg(p.key)})">
                         <div class="d-flex justify-content-between align-items-center">
                             <strong>${p.name}</strong><span class="badge bg-${p.badge}">${p.key === 'velocity' ? '推荐' : (p.key === 'bungeecord' ? '手动下载' : '已有')}</span>
                         </div>
@@ -983,7 +990,7 @@
         const btnRow = document.createElement('div');
         btnRow.className = 'text-end mt-3';
         btnRow.innerHTML = `<button class="btn btn-sm btn-secondary" onclick="closeModal('manageModal')">取消</button>
-            <button class="btn btn-sm btn-primary" onclick="addMembers('${groupId}')">添加</button>`;
+            <button class="btn btn-sm btn-primary" onclick="addMembers(${jsArg(groupId)})">添加</button>`;
         container.appendChild(btnRow);
         document.getElementById('manageContent').innerHTML = '';
         document.getElementById('manageContent').appendChild(container);
@@ -1017,12 +1024,12 @@
                     ${members.length === 0 ? '<div class="text-muted small">无成员</div>' :
                         members.map(m => `<div class="d-flex justify-content-between align-items-center py-1">
                             <span>${escapeHtml(m.name)} <small class="text-muted">(${escapeHtml(m.id)})</small></span>
-                            <button class="btn btn-sm btn-outline-danger py-0 px-2" onclick="removeMember('${groupId}','${escapeHtml(m.id)}')">移除</button>
+                            <button class="btn btn-sm btn-outline-danger py-0 px-2" onclick="removeMember(${jsArg(groupId)},${jsArg(m.id)})">移除</button>
                         </div>`).join('')}
                 </div>
             </div>
             <div class="text-end">
-                <button class="btn btn-sm btn-primary" onclick="renameGroup('${groupId}')">重命名</button>
+                <button class="btn btn-sm btn-primary" onclick="renameGroup(${jsArg(groupId)})">重命名</button>
             </div>
         `;
         document.getElementById('manageContent').innerHTML = '';
@@ -1105,7 +1112,7 @@
             <hr/>
             <div class="d-flex justify-content-between align-items-center mb-2">
                 <h6 class="mb-0">备份管理</h6>
-                <button class="btn btn-sm btn-outline-success" onclick="createBackup('${escapeHtml(inst.id)}')">+ 创建备份</button>
+                <button class="btn btn-sm btn-outline-success" onclick="createBackup(${jsArg(inst.id)})">+ 创建备份</button>
             </div>
             <div class="border rounded" style="max-height:200px;overflow-y:auto;">
                 ${backups.length === 0 ? '<div class="text-muted small p-3">暂无备份</div>' :
@@ -1115,8 +1122,8 @@
                             <small class="text-muted">${escapeHtml(b.createdAt)} · ${formatBytes(b.sizeBytes)}</small>
                         </div>
                         <div class="btn-group btn-group-sm">
-                            <button class="btn btn-outline-warning" onclick="restoreBackup('${escapeHtml(inst.id)}','${escapeHtml(b.fileName)}')">恢复</button>
-                            <button class="btn btn-outline-danger" onclick="deleteBackup('${escapeHtml(inst.id)}','${escapeHtml(b.fileName)}')">删除</button>
+                            <button class="btn btn-outline-warning" onclick="restoreBackup(${jsArg(inst.id)},${jsArg(b.fileName)})">恢复</button>
+                            <button class="btn btn-outline-danger" onclick="deleteBackup(${jsArg(inst.id)},${jsArg(b.fileName)})">删除</button>
                         </div>
                     </div>`).join('')}
             </div>
@@ -1124,9 +1131,9 @@
             <div class="d-flex justify-content-between align-items-center mb-2">
                 <h6 class="mb-0">日志管理</h6>
                 <div class="d-flex gap-1">
-                    <button class="btn btn-sm btn-outline-info" onclick="loadInstanceLog('${escapeHtml(inst.id)}')">查看日志</button>
-                    <button class="btn btn-sm btn-outline-warning" onclick="analyzeInstanceErrors('${escapeHtml(inst.id)}')">分析错误</button>
-                    <button class="btn btn-sm btn-outline-success" onclick="shareInstanceLog('${escapeHtml(inst.id)}')">分享日志</button>
+                    <button class="btn btn-sm btn-outline-info" onclick="loadInstanceLog(${jsArg(inst.id)})">查看日志</button>
+                    <button class="btn btn-sm btn-outline-warning" onclick="analyzeInstanceErrors(${jsArg(inst.id)})">分析错误</button>
+                    <button class="btn btn-sm btn-outline-success" onclick="shareInstanceLog(${jsArg(inst.id)})">分享日志</button>
                 </div>
             </div>
             <div id="instanceLogArea" class="border rounded mb-2" style="max-height:300px;overflow-y:auto;background:#0d0d1a;padding:8px;font-family:Consolas,monospace;font-size:12px;line-height:1.5;display:none;">
@@ -1139,10 +1146,10 @@
                 <h6 class="mb-0">快捷操作</h6>
             </div>
             <div class="d-flex gap-2 flex-wrap">
-                <button class="btn btn-sm btn-outline-danger" onclick="deleteSingle('${escapeHtml(inst.id)}')">删除此实例</button>
+                <button class="btn btn-sm btn-outline-danger" onclick="deleteSingle(${jsArg(inst.id)})">删除此实例</button>
             </div>
             <div class="text-end mt-3">
-                <button class="btn btn-sm btn-primary" onclick="saveInstanceConfig('${escapeHtml(inst.id)}')">保存配置</button>
+                <button class="btn btn-sm btn-primary" onclick="saveInstanceConfig(${jsArg(inst.id)})">保存配置</button>
             </div>
         `;
         document.getElementById('manageContent').innerHTML = '';
@@ -1262,7 +1269,7 @@
                 <small class="text-muted">基础分析 · 检测到 ${errors.length} 条错误(含堆栈)</small>
                 <div class="d-flex gap-1">
                     <input type="text" class="form-control form-control-sm" id="aiRangeInput" placeholder="如 1 或 1-3(空=全部)" style="width:140px;" />
-                    <button class="btn btn-sm btn-primary" onclick="aiAnalyzeErrors('${escapeHtml(id)}')">AI分析</button>
+                    <button class="btn btn-sm btn-primary" onclick="aiAnalyzeErrors(${jsArg(id)})">AI分析</button>
                 </div>
             </div>
             <div class="border rounded" style="max-height:200px;overflow-y:auto;">
@@ -1329,7 +1336,7 @@
             <div class="text-success mb-2">日志已分享到 mclo.gs:</div>
             <div class="d-flex align-items-center gap-2">
                 <a href="${escapeHtml(resp.url)}" target="_blank" class="text-info">${escapeHtml(resp.url)}</a>
-                <button class="btn btn-sm btn-outline-secondary py-0 px-2" onclick="navigator.clipboard.writeText('${escapeHtml(resp.url)}').then(()=>showStatus('已复制链接','success'))">复制</button>
+                <button class="btn btn-sm btn-outline-secondary py-0 px-2" onclick="navigator.clipboard.writeText(${jsArg(resp.url)}).then(()=>showStatus('已复制链接','success'))">复制</button>
             </div>
         </div>`;
     }

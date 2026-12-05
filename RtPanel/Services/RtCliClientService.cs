@@ -288,6 +288,37 @@ namespace RtPanel.Services
                 StartAutoReconnect();
         }
 
+        /// <summary>
+        /// 判断异常是否属于"连接已断开"类故障。
+        /// 只有传输层故障(通道不可用/网络 IO 异常)才允许把面板标记为断线并触发重连;
+        /// 业务级 gRPC 错误(参数非法、权限不足、资源不存在、超时等)只应让本次调用失败,
+        /// 否则一次普通业务报错就会把整个面板踢下线并进入无意义重连。
+        /// </summary>
+        private static bool IsConnectionFailure(Exception ex)
+        {
+            for (var e = ex; e != null; e = e.InnerException)
+            {
+                if (e is RpcException rpc)
+                {
+                    if (rpc.StatusCode == StatusCode.Unavailable) return true;
+                    // gRPC 会把底层连接故障包装成 Internal, 需继续看内部异常
+                    if (rpc.StatusCode == StatusCode.Internal
+                        && (rpc.InnerException is HttpRequestException
+                            || rpc.InnerException is IOException
+                            || rpc.InnerException is System.Net.Sockets.SocketException))
+                        return true;
+                    continue;
+                }
+
+                if (e is HttpRequestException
+                    || e is IOException
+                    || e is System.Net.Sockets.SocketException
+                    || e is ObjectDisposedException)
+                    return true;
+            }
+            return false;
+        }
+
         private void CleanupConnection()
         {
             StopLogStream();
@@ -305,8 +336,9 @@ namespace RtPanel.Services
         private void StartConnectionMonitor()
         {
             StopConnectionMonitor();
-            _monitorCts = new CancellationTokenSource();
-            var token = _monitorCts.Token;
+            var cts = new CancellationTokenSource();
+            _monitorCts = cts;
+            var token = cts.Token;
 
             _ = Task.Run(async () =>
             {
@@ -320,18 +352,23 @@ namespace RtPanel.Services
 
                         try
                         {
-                            if (_client == null)
+                            var client = _client;
+                            if (client == null)
                             {
                                 MarkDisconnected();
                                 return;
                             }
 
-                            await _client.GetStatusAsync(new Empty(),
+                            await client.GetStatusAsync(new Empty(),
                                 headers: GetAuthHeaders(),
                                 deadline: DateTime.UtcNow.AddSeconds(5));
                         }
-                        catch
+                        catch (Exception ex)
                         {
+                            // 仅传输层故障才判定为断线; 业务级报错继续下一轮探测。
+                            // 若期间已建立新连接(监控器被替换), 不再影响新连接。
+                            if (!IsConnectionFailure(ex)) continue;
+                            if (!ReferenceEquals(_monitorCts, cts)) return;
                             MarkDisconnected();
                             return;
                         }
@@ -358,7 +395,7 @@ namespace RtPanel.Services
                     headers: GetAuthHeaders(),
                     deadline: DateTime.UtcNow.AddSeconds(5));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<ExtensionListResponse?> GetExtensionsAsync()
@@ -370,7 +407,7 @@ namespace RtPanel.Services
                     headers: GetAuthHeaders(),
                     deadline: DateTime.UtcNow.AddSeconds(5));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<UnloadExtensionResponse?> UnloadExtensionAsync(string extensionKey)
@@ -382,7 +419,7 @@ namespace RtPanel.Services
                     headers: GetAuthHeaders(),
                     deadline: DateTime.UtcNow.AddSeconds(5));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<LoadExtensionResponse?> LoadExtensionAsync(string extensionPath)
@@ -394,7 +431,7 @@ namespace RtPanel.Services
                     headers: GetAuthHeaders(),
                     deadline: DateTime.UtcNow.AddSeconds(5));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<ExecuteCommandResponse?> ExecuteCommandAsync(string command, string? instanceId = null)
@@ -407,7 +444,7 @@ namespace RtPanel.Services
                     headers: GetAuthHeaders(),
                     deadline: DateTime.UtcNow.AddSeconds(30));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<StatusResponse?> GetStatusAsync()
@@ -419,7 +456,7 @@ namespace RtPanel.Services
                     headers: GetAuthHeaders(),
                     deadline: DateTime.UtcNow.AddSeconds(5));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<ClientListResponse?> GetClientsAsync()
@@ -431,7 +468,7 @@ namespace RtPanel.Services
                     headers: GetAuthHeaders(),
                     deadline: DateTime.UtcNow.AddSeconds(5));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<ConfigResponse?> GetConfigAsync()
@@ -443,7 +480,7 @@ namespace RtPanel.Services
                     headers: GetAuthHeaders(),
                     deadline: DateTime.UtcNow.AddSeconds(5));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SaveConfigResponse?> SaveConfigAsync(string content)
@@ -455,7 +492,7 @@ namespace RtPanel.Services
                     headers: GetAuthHeaders(),
                     deadline: DateTime.UtcNow.AddSeconds(10));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<ConfigFileListResponse?> ListConfigFilesAsync()
@@ -467,7 +504,7 @@ namespace RtPanel.Services
                     headers: GetAuthHeaders(),
                     deadline: DateTime.UtcNow.AddSeconds(5));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<ConfigResponse?> GetConfigFileAsync(string fileName)
@@ -479,7 +516,7 @@ namespace RtPanel.Services
                     headers: GetAuthHeaders(),
                     deadline: DateTime.UtcNow.AddSeconds(5));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SaveConfigResponse?> SaveConfigFileAsync(string fileName, string content)
@@ -491,7 +528,7 @@ namespace RtPanel.Services
                     headers: GetAuthHeaders(),
                     deadline: DateTime.UtcNow.AddSeconds(10));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SystemStatsResponse?> GetSystemStatsAsync()
@@ -503,7 +540,7 @@ namespace RtPanel.Services
                     headers: GetAuthHeaders(),
                     deadline: DateTime.UtcNow.AddSeconds(10));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<ServerFileListResponse?> ListServerFilesAsync(string serverKey = "")
@@ -515,7 +552,7 @@ namespace RtPanel.Services
                     headers: GetAuthHeaders(),
                     deadline: DateTime.UtcNow.AddSeconds(5));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<ServerFileResponse?> GetServerFileAsync(string serverKey, string fileName, int tailLines = 0)
@@ -527,7 +564,7 @@ namespace RtPanel.Services
                     headers: GetAuthHeaders(),
                     deadline: DateTime.UtcNow.AddSeconds(5));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SaveConfigResponse?> SaveServerFileAsync(string serverKey, string fileName, string content)
@@ -539,7 +576,7 @@ namespace RtPanel.Services
                     headers: GetAuthHeaders(),
                     deadline: DateTime.UtcNow.AddSeconds(10));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<CommandListResponse?> GetCommandListAsync()
@@ -551,7 +588,7 @@ namespace RtPanel.Services
                     headers: GetAuthHeaders(),
                     deadline: DateTime.UtcNow.AddSeconds(5));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         // ===== 实例管理 =====
@@ -560,28 +597,28 @@ namespace RtPanel.Services
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GetInstanceListAsync(new Empty(), headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<InstanceActionResponse?> CreateInstanceAsync(CreateInstanceRequest req)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.CreateInstanceAsync(req, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<InstanceActionResponse?> DeleteInstanceAsync(string id, bool deleteFiles)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.DeleteInstanceAsync(new DeleteInstanceRequest { Id = id, DeleteFiles = deleteFiles }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<InstanceActionResponse?> UpdateInstanceAsync(UpdateInstanceRequest req)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.UpdateInstanceAsync(req, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         /// <summary>扫描主机 Java 安装(JAVA_HOME/PATH/常见安装目录)</summary>
@@ -601,7 +638,7 @@ namespace RtPanel.Services
                 var req = new CloneInstanceRequest { Id = id ?? "", NewIdentifier = newIdentifier ?? "", NewName = newName ?? "", CopyFiles = copyFiles };
                 return await _client.CloneInstanceAsync(req, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddMinutes(5));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         /// <summary>解压实例工作目录中的 zip 并返回第一层启动脚本列表</summary>
@@ -613,7 +650,7 @@ namespace RtPanel.Services
                 var req = new ExtractArchiveRequest { Id = id ?? "", RelPath = relPath ?? "" };
                 return await _client.ExtractInstanceArchiveAsync(req, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddMinutes(5));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<InstanceActionResponse?> InstanceActionAsync(string action, List<string> ids)
@@ -625,7 +662,7 @@ namespace RtPanel.Services
                 req.Ids.AddRange(ids);
                 return await _client.InstanceActionAsync(req, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(30));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<InstanceActionResponse?> CreateGroupAsync(string name, List<string> memberIds)
@@ -637,14 +674,14 @@ namespace RtPanel.Services
                 req.MemberIds.AddRange(memberIds);
                 return await _client.CreateGroupAsync(req, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<InstanceActionResponse?> DeleteGroupAsync(string groupId)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.DeleteGroupAsync(new DeleteGroupRequest { GroupId = groupId }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<InstanceActionResponse?> UpdateGroupAsync(string operation, string groupId, string name, List<string> memberIds)
@@ -656,105 +693,105 @@ namespace RtPanel.Services
                 req.MemberIds.AddRange(memberIds);
                 return await _client.UpdateGroupAsync(req, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<InstanceActionResponse?> GroupActionAsync(string action, string groupId)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GroupActionAsync(new GroupActionRequest { Action = action, GroupId = groupId }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(30)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<InstanceDetailResponse?> GetInstanceDetailAsync(string id)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GetInstanceDetailAsync(new InstanceDetailRequest { Id = id }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<InstanceActionResponse?> CreateBackupAsync(string id)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.CreateBackupAsync(new CreateBackupRequest { Id = id }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(120)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<InstanceActionResponse?> RestoreBackupAsync(string id, string fileName)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.RestoreBackupAsync(new RestoreBackupRequest { Id = id, FileName = fileName }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(120)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<InstanceActionResponse?> DeleteBackupAsync(string id, string fileName)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.DeleteBackupAsync(new DeleteBackupRequest { Id = id, FileName = fileName }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(30)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<TaskListResponse?> GetTaskListAsync(string taskType)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GetTaskListAsync(new GetTaskListRequest { TaskType = taskType }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<RtStatusResponse?> GetRtStatusAsync()
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GetRtStatusAsync(new Empty(), headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<PanelDataResponse?> GetPanelDataAsync()
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GetPanelDataAsync(new Empty(), headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<PanelDataResponse?> SavePanelDataAsync(string jsonData)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.SavePanelDataAsync(new PanelDataRequest { JsonData = jsonData }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<ConfigDocsResponse?> GetConfigDocsAsync(string fileName)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GetConfigDocsAsync(new ConfigFileRequest { FileName = fileName ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(5)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<InstanceErrorsResponse?> AnalyzeInstanceErrorsAsync(string id)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.AnalyzeInstanceErrorsAsync(new InstanceDetailRequest { Id = id ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(30)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<AiAnalyzeResponse?> AiAnalyzeInstanceErrorsAsync(string id, string range)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.AiAnalyzeInstanceErrorsAsync(new AiAnalyzeRequest { Id = id ?? "", Range = range ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(300)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<BaseAnalyzeResponse?> BaseAnalyzeInstanceErrorsAsync(string id, string range)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.BaseAnalyzeInstanceErrorsAsync(new AiAnalyzeRequest { Id = id ?? "", Range = range ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(60)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<PlayerEventListResponse?> GetPlayerEventsAsync(string id, int limit = 0)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GetPlayerEventsAsync(new PlayerEventRequest { Id = id ?? "", Limit = limit }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         // ===== AI 技能管理 =====
@@ -762,7 +799,7 @@ namespace RtPanel.Services
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GetAiSkillsAsync(new Empty(), headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> SaveAiSkillAsync(string originalName, string name, string description, string behavior)
@@ -778,14 +815,14 @@ namespace RtPanel.Services
                     Behavior = behavior ?? ""
                 }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(15));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> DeleteAiSkillAsync(string name)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.DeleteAiSkillAsync(new DeleteAiSkillRequest { Name = name ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(15)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<AiSkillListResponse?> ImportAiSkillsAsync(string content, bool overwrite)
@@ -796,7 +833,7 @@ namespace RtPanel.Services
                 return await _client.ImportAiSkillsAsync(new ImportAiSkillsRequest { Content = content ?? "", Overwrite = overwrite },
                     headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(30));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         // ===== AI 记忆管理 =====
@@ -804,7 +841,7 @@ namespace RtPanel.Services
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GetAiMemoriesAsync(new Empty(), headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(15)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> SaveAiMemorySettingsAsync(AiMemorySettings settings)
@@ -815,14 +852,14 @@ namespace RtPanel.Services
                 return await _client.SaveAiMemorySettingsAsync(new AiMemorySettingsRequest { Settings = settings },
                     headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(15));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> ClearAiMemoriesAsync()
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.ClearAiMemoriesAsync(new Empty(), headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(15)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         // ===== AI 自动化观测 =====
@@ -830,7 +867,7 @@ namespace RtPanel.Services
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GetAiAutomationStatusAsync(new Empty(), headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(15)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<AiToolAuditResponse?> GetAiToolAuditAsync(int limit)
@@ -841,7 +878,7 @@ namespace RtPanel.Services
                 return await _client.GetAiToolAuditAsync(new AiToolAuditRequest { Limit = limit },
                     headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(15));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<AiResponseListResponse?> GetAiResponsesAsync(int limit)
@@ -852,7 +889,7 @@ namespace RtPanel.Services
                 return await _client.GetAiResponsesAsync(new AiResponseListRequest { Limit = limit },
                     headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(20));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> DeleteAiResponseAsync(string timestamp, string taskKey)
@@ -864,7 +901,7 @@ namespace RtPanel.Services
                     new DeleteAiResponseRequest { Timestamp = timestamp ?? "", TaskKey = taskKey ?? "" },
                     headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(15));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         // ===== AI 自动化规则 =====
@@ -872,7 +909,7 @@ namespace RtPanel.Services
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GetAiRulesAsync(new Empty(), headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(15)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> SaveAiRulesAsync(IEnumerable<string> rules)
@@ -884,7 +921,7 @@ namespace RtPanel.Services
                 req.Rules.AddRange(rules ?? Enumerable.Empty<string>());
                 return await _client.SaveAiRulesAsync(req, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(15));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         // ===== AI 工作流(任务列表 + 运行参数) =====
@@ -892,7 +929,7 @@ namespace RtPanel.Services
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GetAiWorkflowAsync(new Empty(), headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(20)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> SaveAiTaskAsync(AiTaskConfig task, string originalKey)
@@ -903,7 +940,7 @@ namespace RtPanel.Services
                 var req = new AiTaskRequest { Task = task, OriginalKey = originalKey ?? "" };
                 return await _client.SaveAiTaskAsync(req, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(20));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> DeleteAiTaskAsync(string key)
@@ -914,7 +951,7 @@ namespace RtPanel.Services
                 return await _client.DeleteAiTaskAsync(new AiTaskKeyRequest { Key = key ?? "" },
                     headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(20));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> SaveAiRuntimeAsync(AiRuntimeConfig runtime)
@@ -925,7 +962,7 @@ namespace RtPanel.Services
                 return await _client.SaveAiRuntimeAsync(new AiRuntimeRequest { Runtime = runtime },
                     headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(20));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         // ===== 调度器任务(蓝图编辑器) =====
@@ -933,7 +970,7 @@ namespace RtPanel.Services
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GetSchedulerTasksAsync(new Empty(), headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(15)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> SaveSchedulerTaskAsync(SchedulerTaskInfo task)
@@ -944,7 +981,7 @@ namespace RtPanel.Services
                 return await _client.SaveSchedulerTaskAsync(new SchedulerTaskRequest { Task = task },
                     headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(20));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> DeleteSchedulerTaskAsync(string key)
@@ -955,7 +992,7 @@ namespace RtPanel.Services
                 return await _client.DeleteSchedulerTaskAsync(new SchedulerTaskKeyRequest { Key = key },
                     headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(15));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         // ===== 事件板 =====
@@ -964,21 +1001,21 @@ namespace RtPanel.Services
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GetEventBoardAsync(new EventBoardRequest { Limit = limit }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> MarkEventBoardReadAsync()
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.MarkEventBoardReadAsync(new Empty(), headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> ClearEventBoardAsync()
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.ClearEventBoardAsync(new Empty(), headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         /// <summary>
@@ -1008,21 +1045,21 @@ namespace RtPanel.Services
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.ListPluginsAsync(new InstanceDetailRequest { Id = id ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<JarFileListResponse?> ListModsAsync(string id)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.ListModsAsync(new InstanceDetailRequest { Id = id ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> ToggleJarFileAsync(string id, string fileName, string type)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.ToggleJarFileAsync(new ManageJarFileRequest { Id = id ?? "", FileName = fileName, Type = type }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         /// <summary>插件更新(Modrinth): apply=false 只检查, apply=true 下载并替换。</summary>
@@ -1035,21 +1072,21 @@ namespace RtPanel.Services
                     new UpdatePluginRequest { Id = id ?? "", FileName = fileName ?? "", Apply = apply },
                     headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(90));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> DeleteJarFileAsync(string id, string fileName, string type)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.DeleteJarFileAsync(new ManageJarFileRequest { Id = id ?? "", FileName = fileName, Type = type }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> UploadJarFileAsync(string id, string fileName, string type, byte[] content)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.UploadJarFileAsync(new UploadJarFileRequest { Id = id ?? "", FileName = fileName, Type = type, Content = Google.Protobuf.ByteString.CopyFrom(content) }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(60)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         // ===== 实例文件管理 =====
@@ -1058,7 +1095,7 @@ namespace RtPanel.Services
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.ListInstanceDirAsync(new InstanceDirRequest { Id = id ?? "", RelPath = relPath ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(30)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         /// <summary>打开实例文件下载流(服务器流式)。业务错误(文件不存在等)在遍历流时以 RpcException 抛出, 由调用方处理。</summary>
@@ -1086,7 +1123,7 @@ namespace RtPanel.Services
                     Final = final
                 }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(60));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         /// <summary>上传包(分块)并让 RtCli 导入; final=true 的那一块返回导入结果</summary>
@@ -1103,14 +1140,14 @@ namespace RtPanel.Services
                     Final = final
                 }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(300));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> DeleteInstanceEntryAsync(string id, string relPath, bool recursive)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.DeleteInstanceEntryAsync(new InstanceEntryRequest { Id = id ?? "", RelPath = relPath ?? "", Recursive = recursive }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(120)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         // ===== 包管理器 =====
@@ -1119,28 +1156,28 @@ namespace RtPanel.Services
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.ListPackagesAsync(new Empty(), headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(15)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<PackageActionResponse?> CreatePackageAsync(CreatePackageRequest request)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.CreatePackageAsync(request, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(600)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<PackageOpenResponse?> OpenPackageEditorAsync(string fileName)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.OpenPackageEditorAsync(new PackageStoredRequest { FileName = fileName ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(120)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<PackageDirResponse?> ListPackageDirAsync(string workspaceId, string relPath)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.ListPackageDirAsync(new PackageDirRequest { WorkspaceId = workspaceId ?? "", RelPath = relPath ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(30)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<bool> DownloadPackageFileAsync(string workspaceId, string relPath, Stream output)
@@ -1156,7 +1193,7 @@ namespace RtPanel.Services
                 }
                 return true;
             }
-            catch { MarkDisconnected(); return false; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return false; }
         }
 
         public async Task<SimpleResponse?> UploadPackageFileChunkAsync(string workspaceId, string relPath, long offset, byte[] data, bool final)
@@ -1173,98 +1210,98 @@ namespace RtPanel.Services
                     Final = final
                 }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(300));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> CreatePackageEntryAsync(string workspaceId, string relPath, bool isDir)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.CreatePackageEntryAsync(new PackageCreateEntryRequest { WorkspaceId = workspaceId ?? "", RelPath = relPath ?? "", IsDir = isDir }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(60)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> DeletePackageEntryAsync(string workspaceId, string relPath, bool recursive)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.DeletePackageEntryAsync(new PackageEntryRequest { WorkspaceId = workspaceId ?? "", RelPath = relPath ?? "", Recursive = recursive }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(60)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> RenamePackageEntryAsync(string workspaceId, string oldPath, string newPath)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.RenamePackageEntryAsync(new PackageRenameRequest { WorkspaceId = workspaceId ?? "", OldPath = oldPath ?? "", NewPath = newPath ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(60)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<InstanceTextFileResponse?> ReadPackageTextFileAsync(string workspaceId, string relPath)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.ReadPackageTextFileAsync(new PackageFileRequest { WorkspaceId = workspaceId ?? "", RelPath = relPath ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(30)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> WritePackageTextFileAsync(string workspaceId, string relPath, string content)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.WritePackageTextFileAsync(new PackageTextFileWriteRequest { WorkspaceId = workspaceId ?? "", RelPath = relPath ?? "", Content = content ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(60)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<PackageActionResponse?> SavePackageEditorAsync(string workspaceId, string fileName)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.SavePackageEditorAsync(new SavePackageRequest { WorkspaceId = workspaceId ?? "", FileName = fileName ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(300)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> ClosePackageEditorAsync(string workspaceId)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.ClosePackageEditorAsync(new PackageWorkspaceRequest { WorkspaceId = workspaceId ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(30)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<PackageActionResponse?> ImportStoredPackageAsync(string fileName)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.ImportStoredPackageAsync(new PackageStoredRequest { FileName = fileName ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(600)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> DeleteStoredPackageAsync(string fileName)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.DeleteStoredPackageAsync(new PackageStoredRequest { FileName = fileName ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(60)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> RenameInstanceEntryAsync(string id, string oldPath, string newPath)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.RenameInstanceEntryAsync(new InstanceRenameRequest { Id = id ?? "", OldPath = oldPath ?? "", NewPath = newPath ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(30)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<InstanceTextFileResponse?> ReadInstanceTextFileAsync(string id, string relPath)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.ReadInstanceTextFileAsync(new InstanceFileRequest { Id = id ?? "", RelPath = relPath ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(30)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> WriteInstanceTextFileAsync(string id, string relPath, string content)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.WriteInstanceTextFileAsync(new InstanceTextFileWriteRequest { Id = id ?? "", RelPath = relPath ?? "", Content = content ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(60)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> ManagePlayerAsync(string id, string action, string target, string reason, string command)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.ManagePlayerAsync(new ManagePlayerRequest { Id = id ?? "", Action = action, Target = target ?? "", Reason = reason ?? "", Command = command ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(15)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         // ===== 全服配置 (RM 管理协议 serversettings) =====
@@ -1273,7 +1310,7 @@ namespace RtPanel.Services
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GetServerSettingsAsync(new InstanceDetailRequest { Id = id ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(30)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<SimpleResponse?> SetServerSettingsAsync(string id, List<ServerSettingValue> values)
@@ -1285,7 +1322,7 @@ namespace RtPanel.Services
                 if (values != null) req.Values.AddRange(values);
                 return await _client.SetServerSettingsAsync(req, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(30));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         // ===== RM 管理协议通用操作(游戏规则/名单/服务器控制/能力发现) =====
@@ -1306,7 +1343,7 @@ namespace RtPanel.Services
                 };
                 return await _client.ManageServerAsync(req, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(60));
             }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         // ===== 面板向导 =====
@@ -1315,43 +1352,50 @@ namespace RtPanel.Services
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GetServerTypesAsync(new Empty(), headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<ServerVersionListResponse?> GetServerVersionsAsync(string typeKey)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GetServerVersionsAsync(new ServerVersionRequest { TypeKey = typeKey ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddSeconds(30)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<DownloadServerJarResponse?> DownloadServerJarAsync(string typeKey, string version, string workPath)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.DownloadServerJarAsync(new DownloadServerJarRequest { TypeKey = typeKey ?? "", Version = version ?? "", WorkPath = workPath ?? "" }, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddMinutes(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public async Task<GroupBuildResponse?> GroupBuildAsync(GroupBuildRequest req)
         {
             if (_client == null || !IsConnected) return null;
             try { return await _client.GroupBuildAsync(req, headers: GetAuthHeaders(), deadline: DateTime.UtcNow.AddMinutes(10)); }
-            catch { MarkDisconnected(); return null; }
+            catch (Exception ex) { if (IsConnectionFailure(ex)) MarkDisconnected(); return null; }
         }
 
         public void StartLogStream()
         {
-            if (_client == null || !IsConnected) return;
+            var client = _client;
+            if (client == null || !IsConnected) return;
 
             StopLogStream();
-            _logCts = new CancellationTokenSource();
-            _logStream = _client.StreamLogs(new Empty(), headers: GetAuthHeaders());
+
+            // 流的调用与取消源先取到局部变量: 后台读取任务不得直接访问共享字段,
+            // 否则停止/重连时字段被置空或换成新对象, 会导致旧任务读错流甚至空引用。
+            var cts = new CancellationTokenSource();
+            var token = cts.Token;
+            var stream = client.StreamLogs(new Empty(), headers: GetAuthHeaders());
+            _logCts = cts;
+            _logStream = stream;
 
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await foreach (var log in _logStream.ResponseStream.ReadAllAsync(_logCts.Token))
+                    await foreach (var log in stream.ResponseStream.ReadAllAsync(token))
                     {
                         var levelStr = log.Level switch
                         {
@@ -1366,9 +1410,10 @@ namespace RtPanel.Services
                     }
                 }
                 catch (OperationCanceledException) { }
-                catch
+                catch (Exception ex)
                 {
-                    if (!_manuallyDisconnected)
+                    // 只有确属连接故障、且当前流仍是本次启动的流时, 才判定为断线
+                    if (!_manuallyDisconnected && ReferenceEquals(_logCts, cts) && IsConnectionFailure(ex))
                     {
                         MarkDisconnected();
                     }

@@ -83,7 +83,7 @@ namespace RtCli.Modules.Function
                     _states[key] = state;
                 }
 
-                if (handlerRegex.IsMatch(line))
+                if (ErrorBlockParser.SafeIsMatch(handlerRegex, line))
                 {
                     // 新错误行: 先收尾上一块
                     if (state.InError && state.Buffer.Length > 0)

@@ -97,6 +97,11 @@ namespace RtCli.Modules.Unit
         // 自动同意EULA（全局设置，适用于所有服务端）
         public bool AutoAgreeEula { get; set; } = false;
 
+        // 扩展安全策略: 是否强制要求扩展 DLL 具备有效数字签名(默认开启, 未签名扩展一律拒绝加载)
+        public bool ExtensionRequireSignature { get; set; } = true;
+        // 受信任的扩展发布者证书 SHA256 指纹白名单(留空表示信任所有通过校验的代码签名证书)
+        public List<string> ExtensionTrustedPublishers { get; set; } = new List<string>();
+
         // 启动程序后自动开启服务端并启动AI自动化管理
         public bool StartRunAi { get; set; } = false;
 
@@ -311,6 +316,7 @@ namespace RtCli.Modules.Unit
             App.AutoBackupServers ??= new List<string>();
             App.AutoBackupIgnorePaths ??= new List<string>();
             App.AutoBackupIgnorePatterns ??= new List<string>();
+            App.ExtensionTrustedPublishers ??= new List<string>();
             App.ServerList ??= new Dictionary<string, ServerEntry> { ["default"] = new ServerEntry() };
 
             // 确保当前服务端标识有效
@@ -347,6 +353,8 @@ namespace RtCli.Modules.Unit
             new("run_server_flags", "# JVM启动参数"),
             new("java_path", "# Java可执行文件路径(留空则使用系统默认java)"),
             new("auto_agree_eula", "# 自动同意Minecraft EULA(全局设置, 请确认你已经阅读并同意 https://www.minecraft.net/eula)"),
+            new("extension_require_signature", "# 是否强制要求扩展DLL具备有效数字签名(默认true, 未签名或被篡改的扩展一律拒绝加载)"),
+            new("extension_trusted_publishers", "# 受信任的扩展发布者证书SHA256指纹白名单(留空表示信任所有通过校验的代码签名证书)"),
             new("start_run_ai", "# 启动程序后自动开启MC服务端并启动AI自动化管理(.ai命令功能)"),
             new("enable_auto_tips", "# 是否开启自动提示功能(监控日志自动显示问题提示)"),
             new("done_patterns", "# 服务端启动完成(Done)消息的正则表达式列表(留空则不提示)"),
@@ -424,6 +432,8 @@ namespace RtCli.Modules.Unit
             Intelligence.StopAutoBackup();
             Scheduler.Reload();
             LoadConfig();
+            // 配置热重载后同步扩展安全策略(签名强制开关/发布者白名单), 下次加载扩展时生效
+            Validator.ApplySecurityPolicy();
             ContentManager.ReloadAll();
             Scripts.Reload();
             Support.Reload();

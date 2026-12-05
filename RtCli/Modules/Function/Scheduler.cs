@@ -126,6 +126,8 @@ namespace RtCli.Modules.Function
         private static readonly Dictionary<string, CancellationTokenSource> _delayedTasks = new();
         private static readonly Dictionary<string, List<string>> _eventSubscriptions = new();
         private static readonly object _lock = new();
+        // Start/Stop/Reload 的生命周期锁: 避免并发启动或启动与停止交错导致状态与资源不一致
+        private static readonly object _lifecycleLock = new();
         // 间隔任务的真实分钟间隔与上次执行时间(以 Hangfire job id 为键, 与 OR 分支一一对应)
         private static readonly Dictionary<string, int> _intervalMinutes = new();
         private static readonly Dictionary<string, DateTime> _intervalLastRun = new();
@@ -135,7 +137,12 @@ namespace RtCli.Modules.Function
         // 调度器生命周期取消源: Stop/Reload 时取消, 让延迟任务与长任务及时退出
         private static CancellationTokenSource _schedulerCts = new();
         // 事件驱动任务的并发上限, 避免高频事件瞬间打满线程池
-        private static readonly SemaphoreSlim _eventExecutionLimit = new(4, 4);
+        /// <summary>事件型任务的最大并发数(超出则本次触发直接跳过, 避免事件风暴淹没线程池)</summary>
+        private const int EventExecutionLimit = 4;
+        private static readonly SemaphoreSlim _eventExecutionLimit = new(EventExecutionLimit, EventExecutionLimit);
+
+        /// <summary>调度器停止时, 等待 SchedulerStopEvent 触发任务真正开始执行的最长时间(秒)</summary>
+        private const int SchedulerStopEventGraceSeconds = 5;
         // 事件+时间条件的上次触发时间(键为 任务名+分支+条件)
         private static readonly Dictionary<string, DateTime> _timeCondLastTrigger = new();
         private static readonly object _timeCondLock = new();
@@ -160,9 +167,10 @@ namespace RtCli.Modules.Function
         #region 条件求值引擎
 
         /// <summary>
-        /// 评估执行前置条件，支持 and/or 组合、{rt.xxx}变量、check script、check file
+        /// 评估执行前置条件，支持 and/or 组合、{rt.xxx}变量、check script、check file。
+        /// ct 用于约束 check script 的执行(脚本可能长时间阻塞 worker)。
         /// </summary>
-        private static bool EvaluateCondition(string condition)
+        private static bool EvaluateCondition(string condition, CancellationToken ct = default)
         {
             try
             {
@@ -170,12 +178,15 @@ namespace RtCli.Modules.Function
                 var orParts = SplitByOperator(condition, " or ");
                 foreach (var orPart in orParts)
                 {
+                    ct.ThrowIfCancellationRequested();
+
                     // 再按 and 分割
                     var andParts = SplitByOperator(orPart.Trim(), " and ");
                     bool allMatch = true;
                     foreach (var andPart in andParts)
                     {
-                        if (!EvaluateSingleCondition(andPart.Trim()))
+                        ct.ThrowIfCancellationRequested();
+                        if (!EvaluateSingleCondition(andPart.Trim(), ct))
                         {
                             allMatch = false;
                             break;
@@ -185,6 +196,10 @@ namespace RtCli.Modules.Function
                         return true;
                 }
                 return false;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -257,7 +272,7 @@ namespace RtCli.Modules.Function
         /// <summary>
         /// 评估单个条件
         /// </summary>
-        private static bool EvaluateSingleCondition(string condition)
+        private static bool EvaluateSingleCondition(string condition, CancellationToken ct = default)
         {
             condition = condition.Trim();
             if (string.IsNullOrEmpty(condition))
@@ -266,7 +281,7 @@ namespace RtCli.Modules.Function
             // check script 脚本名称 运算符 值
             if (condition.StartsWith("check script ", StringComparison.OrdinalIgnoreCase))
             {
-                return EvaluateCheckScript(condition.Substring("check script ".Length).Trim());
+                return EvaluateCheckScript(condition.Substring("check script ".Length).Trim(), ct);
             }
 
             // check file 路径 true/false
@@ -381,7 +396,7 @@ namespace RtCli.Modules.Function
         /// <summary>
         /// check script 脚本名称 运算符 值
         /// </summary>
-        private static bool EvaluateCheckScript(string args)
+        private static bool EvaluateCheckScript(string args, CancellationToken ct = default)
         {
             // 格式: 脚本名称 运算符 "值"
             var parts = SplitScriptArgs(args);
@@ -392,8 +407,8 @@ namespace RtCli.Modules.Function
             string op = parts[1];
             string expectedValue = parts[2];
 
-            // 执行脚本获取返回值
-            string scriptResult = ExecuteScriptForResult(scriptName);
+            // 执行脚本获取返回值(受任务超时/调度器停止令牌约束)
+            string scriptResult = ExecuteScriptForResult(scriptName, ct);
 
             return CompareValues(scriptResult, op, expectedValue);
         }
@@ -419,7 +434,7 @@ namespace RtCli.Modules.Function
         /// <summary>
         /// 执行脚本并获取返回值（按异步流捕获 stdout，不做进程级 Console.SetOut 重定向）
         /// </summary>
-        private static string ExecuteScriptForResult(string scriptName)
+        private static string ExecuteScriptForResult(string scriptName, CancellationToken ct = default)
         {
             try
             {
@@ -428,13 +443,17 @@ namespace RtCli.Modules.Function
                 Output.AmbientCapture.Value = sw;
                 try
                 {
-                    Scripts.ExecuteScriptByName(scriptName);
+                    Scripts.ExecuteScriptByName(scriptName, ct);
                 }
                 finally
                 {
                     Output.AmbientCapture.Value = null;
                 }
                 return sw.ToString().Trim();
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -630,48 +649,110 @@ namespace RtCli.Modules.Function
 
         public static void Start()
         {
-            if (_isRunning) return;
+            lock (_lifecycleLock)
+            {
+                if (_isRunning) return;
 
+                try
+                {
+                    // Stop/Reload 后重新创建取消源, 旧延迟任务已全部取消不会再执行
+                    if (_schedulerCts.IsCancellationRequested)
+                    {
+                        var oldCts = _schedulerCts;
+                        _schedulerCts = new CancellationTokenSource();
+                        try { oldCts.Dispose(); } catch { }
+                    }
+
+                    GlobalConfiguration.Configuration
+                        .UseSimpleAssemblyNameTypeSerializer()
+                        .UseRecommendedSerializerSettings()
+                        .UseInMemoryStorage();
+
+                    _jobServer = new BackgroundJobServer(new BackgroundJobServerOptions
+                    {
+                        WorkerCount = 4,
+                        // 必须包含 default: RecurringJob 未指定队列时作业入 default 队列, 若 worker 不监听则永不执行。
+                        // 顺序即优先级: 靠前的队列分配到更多 worker(4 个 worker 按顺序轮询分配)。
+                        Queues = new[] { "fast", "default", "long" }
+                    });
+
+                    _isRunning = true;
+                    RegisterAllTasks();
+                    Log("调度器已启动", 1);
+                    EventBus.Publish(new SchedulerStartEvent());
+                }
+                catch (Exception ex)
+                {
+                    Log($"调度器启动失败: {ex.Message}", 3);
+                    // 启动失败必须回滚: 否则 _isRunning 已为 true, 后续 Start() 会直接返回,
+                    // 调度器将永久停在"已运行但任务未注册完"的状态。
+                    RollbackFailedStart();
+                }
+            }
+        }
+
+        /// <summary>启动失败后的回滚: 取消延迟任务、移除已注册任务与事件订阅、释放 Hangfire 服务并复位运行标志</summary>
+        private static void RollbackFailedStart()
+        {
             try
             {
-                // Stop/Reload 后重新创建取消源, 旧延迟任务已全部取消不会再执行
-                if (_schedulerCts.IsCancellationRequested)
+                foreach (var cts in _delayedTasks.Values)
                 {
-                    var oldCts = _schedulerCts;
-                    _schedulerCts = new CancellationTokenSource();
-                    try { oldCts.Dispose(); } catch { }
+                    try { cts.Cancel(); } catch { }
                 }
+                _delayedTasks.Clear();
 
-                GlobalConfiguration.Configuration
-                    .UseSimpleAssemblyNameTypeSerializer()
-                    .UseRecommendedSerializerSettings()
-                    .UseInMemoryStorage();
+                List<string> jobOwners;
+                lock (_lock) { jobOwners = _hangfireJobIds.Keys.ToList(); }
+                foreach (var owner in jobOwners)
+                    RemoveTrackedJobs(owner);
+                _hangfireJobIds.Clear();
 
-                _jobServer = new BackgroundJobServer(new BackgroundJobServerOptions
+                foreach (var kvp in _eventSubscriptions)
                 {
-                    WorkerCount = 4,
-                    // 必须包含 default: RecurringJob 未指定队列时作业入 default 队列, 若 worker 不监听则永不执行。
-                    // 顺序即优先级: 靠前的队列分配到更多 worker(4 个 worker 按顺序轮询分配)。
-                    Queues = new[] { "fast", "default", "long" }
-                });
+                    foreach (var subId in kvp.Value)
+                    {
+                        try { EventBus.UnsubscribeAll(subId); } catch { }
+                    }
+                }
+                _eventSubscriptions.Clear();
 
-                _isRunning = true;
-                RegisterAllTasks();
-                Log("调度器已启动", 1);
-                EventBus.Publish(new SchedulerStartEvent());
+                try { _jobServer?.Dispose(); } catch { }
+                _jobServer = null;
             }
             catch (Exception ex)
             {
-                Log($"调度器启动失败: {ex.Message}", 3);
+                Output.Debug(ex, "调度器启动失败回滚异常", ThisName);
+            }
+            finally
+            {
+                _isRunning = false;
             }
         }
 
         public static void Stop()
         {
-            if (!_isRunning) return;
-
-            try
+            lock (_lifecycleLock)
             {
+                if (!_isRunning) return;
+
+                try
+                {
+                // 必须先发布停止事件(此时订阅仍有效、生命周期令牌未取消), 否则订阅 SchedulerStopEvent 的任务永远不会触发。
+                // 事件型任务为异步派发, 因此给予有限的等待窗口, 让它们真正开始执行。
+                try
+                {
+                    EventBus.Publish(new SchedulerStopEvent());
+
+                    var deadline = DateTime.UtcNow.AddSeconds(SchedulerStopEventGraceSeconds);
+                    while (_eventExecutionLimit.CurrentCount < EventExecutionLimit && DateTime.UtcNow < deadline)
+                        Thread.Sleep(100);
+                }
+                catch (Exception ex)
+                {
+                    Log($"发布调度器停止事件失败: {ex.Message}", 2);
+                }
+
                 // 取消调度器生命周期令牌(延迟/超时/脚本任务随之退出)
                 try { _schedulerCts.Cancel(); }
                 catch (Exception ex) { Output.Debug(ex, "取消调度器令牌失败", ThisName); }
@@ -706,19 +787,30 @@ namespace RtCli.Modules.Function
                 _jobServer = null;
                 _isRunning = false;
                 Log("调度器已停止", 1);
-                EventBus.Publish(new SchedulerStopEvent());
-            }
-            catch (Exception ex)
-            {
-                Log($"调度器停止失败: {ex.Message}", 3);
+                }
+                catch (Exception ex)
+                {
+                    Log($"调度器停止失败: {ex.Message}", 3);
+                }
+                finally
+                {
+                    // 中途异常也必须释放 Hangfire 服务并复位运行标志, 否则调度器会卡在"运行中"无法再次启动
+                    try { _jobServer?.Dispose(); } catch { }
+                    _jobServer = null;
+                    _isRunning = false;
+                }
             }
         }
 
         public static void Reload()
         {
-            Stop();
-            LoadSettings();
-            Start();
+            // 整体持锁: 避免并发 Reload 交错执行 Stop/Start 造成任务重复注册或漏注册
+            lock (_lifecycleLock)
+            {
+                Stop();
+                LoadSettings();
+                Start();
+            }
         }
 
         private static void RegisterAllTasks()
@@ -1768,10 +1860,17 @@ namespace RtCli.Modules.Function
                     }
                 }
 
+                // 超时处理: 链接调度器令牌, 超时或调度器停止都能中断。
+                // 超时令牌必须先于条件求值创建, 否则 check script 执行的脚本不受任务超时约束
+                // (Python 脚本最长可阻塞 worker 120 秒)。
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                if (task.Rules.TimeoutMs > 0)
+                    cts.CancelAfter(task.Rules.TimeoutMs);
+
                 // 检查执行前置条件
                 if (!string.IsNullOrWhiteSpace(task.Condition))
                 {
-                    if (!EvaluateCondition(task.Condition))
+                    if (!EvaluateCondition(task.Condition, cts.Token))
                     {
                         Log($"任务 {taskName} 条件不满足，跳过执行: {task.Condition}", 1);
                         return;
@@ -1789,19 +1888,9 @@ namespace RtCli.Modules.Function
                     return;
                 }
 
-                ct.ThrowIfCancellationRequested();
+                cts.Token.ThrowIfCancellationRequested();
 
-                // 超时处理: 链接调度器令牌, 超时或调度器停止都能中断
-                if (task.Rules.TimeoutMs > 0)
-                {
-                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    cts.CancelAfter(task.Rules.TimeoutMs);
-                    await ExecuteTaskCore(taskName, task, extraParam, cts.Token);
-                }
-                else
-                {
-                    await ExecuteTaskCore(taskName, task, extraParam, ct);
-                }
+                await ExecuteTaskCore(taskName, task, extraParam, cts.Token);
 
                 // 延续任务(记录调用链, 检测 A->B->A 循环)
                 if (task.Rules.ContinueTasks.Count > 0)
